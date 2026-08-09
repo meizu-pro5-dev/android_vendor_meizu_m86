@@ -82,8 +82,6 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib/hw/audio.primary.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/audio.primary.m86.so \
     vendor/meizu/m86/proprietary/lib/hw/camera.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.m86.so \
     vendor/meizu/m86/proprietary/lib/hw/dis_effect.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/dis_effect.m86.so \
-    vendor/meizu/m86/proprietary/lib/hw/gralloc.exynos5.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/gralloc.exynos5.so \
-    vendor/meizu/m86/proprietary/lib/hw/hwcomposer.exynos5.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/hwcomposer.exynos5.so \
     vendor/meizu/m86/proprietary/lib/hw/memtrack.exynos5.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/memtrack.exynos5.so \
     vendor/meizu/m86/proprietary/lib/libExynosHWCService.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libExynosHWCService.so \
     vendor/meizu/m86/proprietary/lib/libExynosOMX_Core.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libExynosOMX_Core.so \
@@ -93,18 +91,15 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib/libcam.common.meizu.platform.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libcam.common.meizu.platform.so \
     vendor/meizu/m86/proprietary/lib/libcsc.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libcsc.so \
     vendor/meizu/m86/proprietary/lib/libdis_core.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libdis_core.so \
-    vendor/meizu/m86/proprietary/lib/libdisplay.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libdisplay.so \
     vendor/meizu/m86/proprietary/lib/libexynoscamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynoscamera.so \
     vendor/meizu/m86/proprietary/lib/libexynosgscaler.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynosgscaler.so \
     vendor/meizu/m86/proprietary/lib/libexynosscaler.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynosscaler.so \
     vendor/meizu/m86/proprietary/lib/libexynosutils.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynosutils.so \
     vendor/meizu/m86/proprietary/lib/libexynosv4l2.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynosv4l2.so \
     vendor/meizu/m86/proprietary/lib/libfilter_effects.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libfilter_effects.so \
-    vendor/meizu/m86/proprietary/lib/libhdmi.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libhdmi.so \
     vendor/meizu/m86/proprietary/lib/libhwcutils.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libhwcutils.so \
     vendor/meizu/m86/proprietary/lib/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libhwjpeg.so \
     vendor/meizu/m86/proprietary/lib/libimageproc.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libimageproc.so \
-    vendor/meizu/m86/proprietary/lib/libion.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libion.so \
     vendor/meizu/m86/proprietary/lib/libmakeup_style.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libmakeup_style.so \
     vendor/meizu/m86/proprietary/lib/libmeizucamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libmeizucamera.so \
     vendor/meizu/m86/proprietary/lib/libmpbase.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libmpbase.so \
@@ -162,8 +157,6 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib64/hw/audio.primary.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/audio.primary.m86.so \
     vendor/meizu/m86/proprietary/lib64/hw/dis_effect.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/dis_effect.m86.so \
     vendor/meizu/m86/proprietary/lib64/hw/gps.default.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/gps.default.so \
-    vendor/meizu/m86/proprietary/lib64/hw/gralloc.exynos5.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/gralloc.exynos5.so \
-    vendor/meizu/m86/proprietary/lib64/hw/hwcomposer.exynos5.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/hwcomposer.exynos5.so \
     vendor/meizu/m86/proprietary/lib64/hw/memtrack.exynos5.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/memtrack.exynos5.so \
     vendor/meizu/m86/proprietary/lib64/hw/sensors.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/sensors.m86.so \
     vendor/meizu/m86/proprietary/lib64/libExynosHWCService.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libExynosHWCService.so \
@@ -171,16 +164,13 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib64/libExynosOMX_Resourcemanager.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libExynosOMX_Resourcemanager.so \
     vendor/meizu/m86/proprietary/lib64/libcsc.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libcsc.so \
     vendor/meizu/m86/proprietary/lib64/libdis_core.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libdis_core.so \
-    vendor/meizu/m86/proprietary/lib64/libdisplay.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libdisplay.so \
     vendor/meizu/m86/proprietary/lib64/libexynosgscaler.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libexynosgscaler.so \
     vendor/meizu/m86/proprietary/lib64/libexynosscaler.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libexynosscaler.so \
     vendor/meizu/m86/proprietary/lib64/libexynosutils.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libexynosutils.so \
     vendor/meizu/m86/proprietary/lib64/libexynosv4l2.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libexynosv4l2.so \
-    vendor/meizu/m86/proprietary/lib64/libhdmi.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libhdmi.so \
     vendor/meizu/m86/proprietary/lib64/libhwcutils.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libhwcutils.so \
     vendor/meizu/m86/proprietary/lib64/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libhwjpeg.so \
     vendor/meizu/m86/proprietary/lib64/libimageproc.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libimageproc.so \
-    vendor/meizu/m86/proprietary/lib64/libion.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libion.so \
     vendor/meizu/m86/proprietary/lib64/libmeizucamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libmeizucamera.so \
     vendor/meizu/m86/proprietary/lib64/libmpp.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libmpp.so \
     vendor/meizu/m86/proprietary/lib64/libril_sitril.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libril_sitril.so \
