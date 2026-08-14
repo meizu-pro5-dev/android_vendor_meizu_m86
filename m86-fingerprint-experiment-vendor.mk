@@ -10,6 +10,8 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/app/mcRegistry/07060000000000000000000000000000.tlbin:$(TARGET_COPY_OUT_SYSTEM)/app/mcRegistry/07060000000000000000000000000000.tlbin \
     vendor/meizu/m86/proprietary/app/mcRegistry/07061000000000000000000000000000.tlbin:$(TARGET_COPY_OUT_SYSTEM)/app/mcRegistry/07061000000000000000000000000000.tlbin \
     vendor/meizu/m86/proprietary/bin/mcDriverDaemon:$(TARGET_COPY_OUT_SYSTEM)/bin/mcDriverDaemon \
+    vendor/meizu/m86/proprietary/lib/hw/gatekeeper.exynos7420.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/gatekeeper.m86.so \
+    vendor/meizu/m86/proprietary/lib64/hw/gatekeeper.exynos7420.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/gatekeeper.m86.so \
     vendor/meizu/m86/proprietary/lib64/hw/fingerprint.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/fingerprint.m86.so \
     vendor/meizu/m86/proprietary/lib64/lib_fpc_tac_shared.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/lib_fpc_tac_shared.so \
     vendor/meizu/m86/proprietary/vendor/lib/libMcClient.so:$(TARGET_COPY_OUT_VENDOR)/lib/libMcClient.so \
