@@ -1,7 +1,7 @@
 # Copyright (C) 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 
-# Inert by default. Only lineage_m86_nfc_experiment inherits this file.
+# Selected by the integrated default product and lineage_m86_nfc_experiment.
 # The Flyme firmware blob is an ELF64 container exporting the classic
 # gphDnldNfc_DlSeq/DlSeqSz download symbols.  The NXP HAL dlopens it from
 # /vendor/lib/libpn547_fw.so; the 64-bit linker resolves that under

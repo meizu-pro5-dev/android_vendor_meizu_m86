@@ -1,7 +1,7 @@
 # Copyright (C) 2026 The LineageOS Project
 # SPDX-License-Identifier: Apache-2.0
 
-# Inert by default. Only lineage_m86_fingerprint_experiment inherits this file.
+# Selected by the integrated default product and lineage_m86_fingerprint_experiment.
 PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/app/020a0000000000000000000000000000.drbin:$(TARGET_COPY_OUT_SYSTEM)/app/020a0000000000000000000000000000.drbin \
     vendor/meizu/m86/proprietary/app/mcRegistry/04010000000000000000000000000000.tlbin:$(TARGET_COPY_OUT_SYSTEM)/app/mcRegistry/04010000000000000000000000000000.tlbin \
@@ -12,7 +12,7 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/bin/mcDriverDaemon:$(TARGET_COPY_OUT_SYSTEM)/bin/mcDriverDaemon \
     vendor/meizu/m86/proprietary/lib/hw/gatekeeper.exynos7420.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/gatekeeper.m86.so \
     vendor/meizu/m86/proprietary/lib64/hw/gatekeeper.exynos7420.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/gatekeeper.m86.so \
-    vendor/meizu/m86/proprietary/lib64/hw/fingerprint.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/fingerprint.m86.so \
+    vendor/meizu/m86/proprietary/lib64/hw/fingerprint.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/fingerprint.m86.flyme.so \
     vendor/meizu/m86/proprietary/lib64/lib_fpc_tac_shared.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/lib_fpc_tac_shared.so \
     vendor/meizu/m86/proprietary/vendor/lib/libMcClient.so:$(TARGET_COPY_OUT_VENDOR)/lib/libMcClient.so \
     vendor/meizu/m86/proprietary/vendor/lib/libMcRegistry.so:$(TARGET_COPY_OUT_VENDOR)/lib/libMcRegistry.so \
