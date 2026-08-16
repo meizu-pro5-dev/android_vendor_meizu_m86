@@ -74,12 +74,9 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib/hw/audio.primary.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/audio.primary.m86.flyme.so \
     vendor/meizu/m86/proprietary/lib/hw/camera.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.m86.so \
     vendor/meizu/m86/proprietary/lib/hw/dis_effect.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/dis_effect.m86.so \
-    vendor/meizu/m86/proprietary/lib/libExynosOMX_Core.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libExynosOMX_Core.so \
-    vendor/meizu/m86/proprietary/lib/libExynosOMX_Resourcemanager.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libExynosOMX_Resourcemanager.so \
     vendor/meizu/m86/proprietary/lib/libSonyIMX230PdafLibrary.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libSonyIMX230PdafLibrary.so \
     vendor/meizu/m86/proprietary/lib/libarcsoft_makeup.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libarcsoft_makeup.so \
     vendor/meizu/m86/proprietary/lib/libcam.common.meizu.platform.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libcam.common.meizu.platform.so \
-    vendor/meizu/m86/proprietary/lib/libcsc.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libcsc.so \
     vendor/meizu/m86/proprietary/lib/libdis_core.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libdis_core.so \
     vendor/meizu/m86/proprietary/lib/libexynoscamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynoscamera.so \
     vendor/meizu/m86/proprietary/lib/libfilter_effects.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libfilter_effects.so \
@@ -99,22 +96,11 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib/libsitril-jniif.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libsitril-jniif.so \
     vendor/meizu/m86/proprietary/lib/libsitril-wlan.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libsitril-wlan.so \
     vendor/meizu/m86/proprietary/lib/libsitril.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libsitril.so \
-    vendor/meizu/m86/proprietary/lib/libstagefrighthw.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libstagefrighthw.so \
     vendor/meizu/m86/proprietary/lib/libstlport.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libstlport.so \
     vendor/meizu/m86/proprietary/lib/libtfa9890.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libtfa9890.so \
     vendor/meizu/m86/proprietary/lib/libvfb_render.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libvfb_render.so \
     vendor/meizu/m86/proprietary/lib/libvmp_render.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libvmp_render.so \
     vendor/meizu/m86/proprietary/lib/libwebrtc_audio_preprocessing.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libwebrtc_audio_preprocessing.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.AVC.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.AVC.Decoder.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.AVC.Encoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.AVC.Encoder.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.HEVC.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.HEVC.Decoder.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.HEVC.Encoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.HEVC.Encoder.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.MPEG4.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.MPEG4.Decoder.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.MPEG4.Encoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.MPEG4.Encoder.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.VP8.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.VP8.Decoder.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.VP8.Encoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.VP8.Encoder.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.VP9.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.VP9.Decoder.so \
-    vendor/meizu/m86/proprietary/lib/omx/libOMX.Exynos.WMV.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib/omx/libOMX.Exynos.WMV.Decoder.so \
     vendor/meizu/m86/proprietary/lib/soundfx/libaudiopreprocessing.so:$(TARGET_COPY_OUT_SYSTEM)/lib/soundfx/libaudiopreprocessing.so \
     vendor/meizu/m86/proprietary/lib/soundfx/libbundlewrapper.so:$(TARGET_COPY_OUT_SYSTEM)/lib/soundfx/libbundlewrapper.so \
     vendor/meizu/m86/proprietary/lib/soundfx/libdownmix.so:$(TARGET_COPY_OUT_SYSTEM)/lib/soundfx/libdownmix.so \
@@ -141,9 +127,6 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib64/hw/dis_effect.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/dis_effect.m86.so \
     vendor/meizu/m86/proprietary/lib64/hw/gps.default.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/gps.default.so \
     vendor/meizu/m86/proprietary/lib64/hw/sensors.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/sensors.m86.so \
-    vendor/meizu/m86/proprietary/lib64/libExynosOMX_Core.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libExynosOMX_Core.so \
-    vendor/meizu/m86/proprietary/lib64/libExynosOMX_Resourcemanager.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libExynosOMX_Resourcemanager.so \
-    vendor/meizu/m86/proprietary/lib64/libcsc.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libcsc.so \
     vendor/meizu/m86/proprietary/lib64/libdis_core.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libdis_core.so \
     vendor/meizu/m86/proprietary/lib64/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libhwjpeg.so \
     vendor/meizu/m86/proprietary/lib64/libimageproc.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libimageproc.so \
@@ -157,18 +140,7 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib64/libsitril-jniif.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libsitril-jniif.so \
     vendor/meizu/m86/proprietary/lib64/libsitril-wlan.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libsitril-wlan.so \
     vendor/meizu/m86/proprietary/lib64/libsitril.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libsitril.so \
-    vendor/meizu/m86/proprietary/lib64/libstagefrighthw.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libstagefrighthw.so \
     vendor/meizu/m86/proprietary/lib64/libtfa9890.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libtfa9890.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.AVC.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.AVC.Decoder.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.AVC.Encoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.AVC.Encoder.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.HEVC.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.HEVC.Decoder.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.HEVC.Encoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.HEVC.Encoder.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.MPEG4.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.MPEG4.Decoder.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.MPEG4.Encoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.MPEG4.Encoder.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.VP8.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.VP8.Decoder.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.VP8.Encoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.VP8.Encoder.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.VP9.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.VP9.Decoder.so \
-    vendor/meizu/m86/proprietary/lib64/omx/libOMX.Exynos.WMV.Decoder.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/omx/libOMX.Exynos.WMV.Decoder.so \
     vendor/meizu/m86/proprietary/lib64/soundfx/libbundlewrapper.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/soundfx/libbundlewrapper.so \
     vendor/meizu/m86/proprietary/lib64/soundfx/libdownmix.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/soundfx/libdownmix.so \
     vendor/meizu/m86/proprietary/lib64/soundfx/libldnhncr.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/soundfx/libldnhncr.so \
