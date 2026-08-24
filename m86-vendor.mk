@@ -72,7 +72,7 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib/extend/libExtractor.WAV.so:$(TARGET_COPY_OUT_SYSTEM)/lib/extend/libExtractor.WAV.so \
     vendor/meizu/m86/proprietary/lib/extend/libExtractor.matroska.so:$(TARGET_COPY_OUT_SYSTEM)/lib/extend/libExtractor.matroska.so \
     vendor/meizu/m86/proprietary/lib/hw/audio.primary.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/audio.primary.m86.flyme.so \
-    vendor/meizu/m86/proprietary/lib/hw/camera.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.m86.so \
+    vendor/meizu/m86/proprietary/lib/hw/camera.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.m86.stock.so \
     vendor/meizu/m86/proprietary/lib/hw/dis_effect.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/dis_effect.m86.so \
     vendor/meizu/m86/proprietary/lib/libSonyIMX230PdafLibrary.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libSonyIMX230PdafLibrary.so \
     vendor/meizu/m86/proprietary/lib/libarcsoft_makeup.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libarcsoft_makeup.so \
