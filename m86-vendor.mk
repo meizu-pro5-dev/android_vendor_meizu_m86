@@ -179,9 +179,11 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/vendor/lib64/mediadrm/libdrmclearkeyplugin.so:$(TARGET_COPY_OUT_VENDOR)/lib64/mediadrm/libdrmclearkeyplugin.so
 
 ifneq ($(M86_USE_PREBUILT_EXYNOS_HAL3),true)
+ifneq ($(M86_USE_NATIVE_EXYNOS_HAL3),true)
 PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib/hw/camera.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.m86.stock.so \
     vendor/meizu/m86/proprietary/lib/libexynoscamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynoscamera.so \
     vendor/meizu/m86/proprietary/lib/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libhwjpeg.so \
     vendor/meizu/m86/proprietary/lib64/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libhwjpeg.so
+endif
 endif
