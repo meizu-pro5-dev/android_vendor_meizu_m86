@@ -19,6 +19,13 @@ PRODUCT_SOONG_NAMESPACES += \
     vendor/meizu/m86
 
 PRODUCT_COPY_FILES += \
+    vendor/meizu/m86/proprietary/vendor/lib/hw/camera.vendor.exynos5.so:$(TARGET_COPY_OUT_VENDOR)/lib/hw/camera.vendor.exynos5.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libexynoscamera.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynoscamera.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libexynoscamera3.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynoscamera3.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libhwjpeg.so:$(TARGET_COPY_OUT_VENDOR)/lib/libhwjpeg.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libsecnativefeature.so:$(TARGET_COPY_OUT_VENDOR)/lib/libsecnativefeature.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libsensorlistener.so:$(TARGET_COPY_OUT_VENDOR)/lib/libsensorlistener.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libuniplugin.so:$(TARGET_COPY_OUT_VENDOR)/lib/libuniplugin.so \
     vendor/meizu/m86/proprietary/bin/86_OTP.sh:$(TARGET_COPY_OUT_SYSTEM)/bin/86_OTP.sh \
     vendor/meizu/m86/proprietary/bin/cbd:$(TARGET_COPY_OUT_SYSTEM)/bin/cbd \
     vendor/meizu/m86/proprietary/bin/check_OTP.sh:$(TARGET_COPY_OUT_SYSTEM)/bin/check_OTP.sh \
