@@ -18,14 +18,18 @@
 PRODUCT_SOONG_NAMESPACES += \
     vendor/meizu/m86
 
+ifeq ($(M86_USE_PREBUILT_EXYNOS_HAL3),true)
 PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/vendor/lib/hw/camera.vendor.exynos5.so:$(TARGET_COPY_OUT_VENDOR)/lib/hw/camera.vendor.exynos5.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libexynoscamera_routea.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynoscamera_routea.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libexynoscamera3_routea.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynoscamera3_routea.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libhwjpeg_routea.so:$(TARGET_COPY_OUT_VENDOR)/lib/libhwjpeg_routea.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libsecnativefeature_routea.so:$(TARGET_COPY_OUT_VENDOR)/lib/libsecnativefeature_routea.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libsensorlistener_routea.so:$(TARGET_COPY_OUT_VENDOR)/lib/libsensorlistener_routea.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libuniplugin_routea.so:$(TARGET_COPY_OUT_VENDOR)/lib/libuniplugin_routea.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libexynoscamera.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynoscamera.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libexynoscamera3.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynoscamera3.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libhwjpeg.so:$(TARGET_COPY_OUT_VENDOR)/lib/libhwjpeg.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libsecnativefeature.so:$(TARGET_COPY_OUT_VENDOR)/lib/libsecnativefeature.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libsensorlistener.so:$(TARGET_COPY_OUT_VENDOR)/lib/libsensorlistener.so \
+    vendor/meizu/m86/proprietary/vendor/lib/libuniplugin.so:$(TARGET_COPY_OUT_VENDOR)/lib/libuniplugin.so
+endif
+
+PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/bin/86_OTP.sh:$(TARGET_COPY_OUT_SYSTEM)/bin/86_OTP.sh \
     vendor/meizu/m86/proprietary/bin/cbd:$(TARGET_COPY_OUT_SYSTEM)/bin/cbd \
     vendor/meizu/m86/proprietary/bin/check_OTP.sh:$(TARGET_COPY_OUT_SYSTEM)/bin/check_OTP.sh \
@@ -79,15 +83,12 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib/extend/libExtractor.WAV.so:$(TARGET_COPY_OUT_SYSTEM)/lib/extend/libExtractor.WAV.so \
     vendor/meizu/m86/proprietary/lib/extend/libExtractor.matroska.so:$(TARGET_COPY_OUT_SYSTEM)/lib/extend/libExtractor.matroska.so \
     vendor/meizu/m86/proprietary/lib/hw/audio.primary.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/audio.primary.m86.flyme.so \
-    vendor/meizu/m86/proprietary/lib/hw/camera.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.m86.stock.so \
     vendor/meizu/m86/proprietary/lib/hw/dis_effect.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/dis_effect.m86.so \
     vendor/meizu/m86/proprietary/lib/libSonyIMX230PdafLibrary.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libSonyIMX230PdafLibrary.so \
     vendor/meizu/m86/proprietary/lib/libarcsoft_makeup.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libarcsoft_makeup.so \
     vendor/meizu/m86/proprietary/lib/libcam.common.meizu.platform.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libcam.common.meizu.platform.so \
     vendor/meizu/m86/proprietary/lib/libdis_core.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libdis_core.so \
-    vendor/meizu/m86/proprietary/lib/libexynoscamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynoscamera.so \
     vendor/meizu/m86/proprietary/lib/libfilter_effects.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libfilter_effects.so \
-    vendor/meizu/m86/proprietary/lib/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libhwjpeg.so \
     vendor/meizu/m86/proprietary/lib/libimageproc.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libimageproc.so \
     vendor/meizu/m86/proprietary/lib/libmakeup_style.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libmakeup_style.so \
     vendor/meizu/m86/proprietary/lib/libmeizucamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libmeizucamera.so \
@@ -135,7 +136,6 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/lib64/hw/gps.default.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/gps.default.so \
     vendor/meizu/m86/proprietary/lib64/hw/sensors.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/hw/sensors.m86.so \
     vendor/meizu/m86/proprietary/lib64/libdis_core.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libdis_core.so \
-    vendor/meizu/m86/proprietary/lib64/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libhwjpeg.so \
     vendor/meizu/m86/proprietary/lib64/libimageproc.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libimageproc.so \
     vendor/meizu/m86/proprietary/lib64/libmeizucamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libmeizucamera.so \
     vendor/meizu/m86/proprietary/lib64/libril_sitril.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libril_sitril.so \
@@ -177,3 +177,11 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/vendor/lib64/egl/libGLES_mali.so:$(TARGET_COPY_OUT_VENDOR)/lib64/egl/libGLES_mali.so \
     vendor/meizu/m86/proprietary/vendor/lib64/libskia_opt.so:$(TARGET_COPY_OUT_VENDOR)/lib64/libskia_opt.so \
     vendor/meizu/m86/proprietary/vendor/lib64/mediadrm/libdrmclearkeyplugin.so:$(TARGET_COPY_OUT_VENDOR)/lib64/mediadrm/libdrmclearkeyplugin.so
+
+ifneq ($(M86_USE_PREBUILT_EXYNOS_HAL3),true)
+PRODUCT_COPY_FILES += \
+    vendor/meizu/m86/proprietary/lib/hw/camera.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.m86.stock.so \
+    vendor/meizu/m86/proprietary/lib/libexynoscamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynoscamera.so \
+    vendor/meizu/m86/proprietary/lib/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libhwjpeg.so \
+    vendor/meizu/m86/proprietary/lib64/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libhwjpeg.so
+endif
