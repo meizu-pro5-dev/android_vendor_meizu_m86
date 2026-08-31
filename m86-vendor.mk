@@ -18,17 +18,6 @@
 PRODUCT_SOONG_NAMESPACES += \
     vendor/meizu/m86
 
-ifeq ($(M86_USE_PREBUILT_EXYNOS_HAL3),true)
-PRODUCT_COPY_FILES += \
-    vendor/meizu/m86/proprietary/vendor/lib/hw/camera.vendor.exynos5.so:$(TARGET_COPY_OUT_VENDOR)/lib/hw/camera.vendor.exynos5.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libexynoscamera.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynoscamera.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libexynoscamera3.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynoscamera3.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libhwjpeg.so:$(TARGET_COPY_OUT_VENDOR)/lib/libhwjpeg.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libsecnativefeature.so:$(TARGET_COPY_OUT_VENDOR)/lib/libsecnativefeature.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libsensorlistener.so:$(TARGET_COPY_OUT_VENDOR)/lib/libsensorlistener.so \
-    vendor/meizu/m86/proprietary/vendor/lib/libuniplugin.so:$(TARGET_COPY_OUT_VENDOR)/lib/libuniplugin.so
-endif
-
 PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/bin/86_OTP.sh:$(TARGET_COPY_OUT_SYSTEM)/bin/86_OTP.sh \
     vendor/meizu/m86/proprietary/bin/cbd:$(TARGET_COPY_OUT_SYSTEM)/bin/cbd \
@@ -177,13 +166,3 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/vendor/lib64/egl/libGLES_mali.so:$(TARGET_COPY_OUT_VENDOR)/lib64/egl/libGLES_mali.so \
     vendor/meizu/m86/proprietary/vendor/lib64/libskia_opt.so:$(TARGET_COPY_OUT_VENDOR)/lib64/libskia_opt.so \
     vendor/meizu/m86/proprietary/vendor/lib64/mediadrm/libdrmclearkeyplugin.so:$(TARGET_COPY_OUT_VENDOR)/lib64/mediadrm/libdrmclearkeyplugin.so
-
-ifneq ($(M86_USE_PREBUILT_EXYNOS_HAL3),true)
-ifneq ($(M86_USE_NATIVE_EXYNOS_HAL3),true)
-PRODUCT_COPY_FILES += \
-    vendor/meizu/m86/proprietary/lib/hw/camera.m86.so:$(TARGET_COPY_OUT_SYSTEM)/lib/hw/camera.m86.stock.so \
-    vendor/meizu/m86/proprietary/lib/libexynoscamera.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libexynoscamera.so \
-    vendor/meizu/m86/proprietary/lib/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib/libhwjpeg.so \
-    vendor/meizu/m86/proprietary/lib64/libhwjpeg.so:$(TARGET_COPY_OUT_SYSTEM)/lib64/libhwjpeg.so
-endif
-endif
