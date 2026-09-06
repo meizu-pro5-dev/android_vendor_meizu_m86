@@ -170,11 +170,11 @@ PRODUCT_COPY_FILES += \
     vendor/meizu/m86/proprietary/vendor/firmware/setfile_imx230.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/setfile_imx230.bin \
     vendor/meizu/m86/proprietary/vendor/firmware/setfile_ov5670.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/setfile_ov5670.bin \
     vendor/meizu/m86/proprietary/vendor/firmware/st_fts.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/st_fts.bin \
-    vendor/meizu/m86/proprietary/vendor/lib/egl/libGLES_mali.so:$(TARGET_COPY_OUT_VENDOR)/lib/egl/libGLES_mali.so \
+    vendor/meizu/m86/proprietary/$(M86_GPU_BLOB_PREFIX)vendor/lib/egl/libGLES_mali.so:$(TARGET_COPY_OUT_VENDOR)/lib/egl/libGLES_mali.so \
     vendor/meizu/m86/proprietary/vendor/lib/libbt-vendor.so:$(TARGET_COPY_OUT_VENDOR)/lib/libbt-vendor.so \
     vendor/meizu/m86/proprietary/vendor/lib/libexynosuvs.so:$(TARGET_COPY_OUT_VENDOR)/lib/libexynosuvs.so \
     vendor/meizu/m86/proprietary/vendor/lib/mediadrm/libdrmclearkeyplugin.so:$(TARGET_COPY_OUT_VENDOR)/lib/mediadrm/libdrmclearkeyplugin.so \
-    vendor/meizu/m86/proprietary/vendor/lib64/egl/libGLES_mali.so:$(TARGET_COPY_OUT_VENDOR)/lib64/egl/libGLES_mali.so \
+    vendor/meizu/m86/proprietary/$(M86_GPU_BLOB_PREFIX)vendor/lib64/egl/libGLES_mali.so:$(TARGET_COPY_OUT_VENDOR)/lib64/egl/libGLES_mali.so \
     vendor/meizu/m86/proprietary/vendor/lib64/libskia_opt.so:$(TARGET_COPY_OUT_VENDOR)/lib64/libskia_opt.so \
     vendor/meizu/m86/proprietary/vendor/lib64/mediadrm/libdrmclearkeyplugin.so:$(TARGET_COPY_OUT_VENDOR)/lib64/mediadrm/libdrmclearkeyplugin.so
 
