@@ -1,0 +1,118 @@
+//
+// Copyright (C) 2026 Meizu PRO 5 Mainline Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Dual-ABI (arm64 + arm) Mesa3D 26.1.0-devel Panfrost OpenGL ES 3.1 prebuilts
+// built out-of-tree from AOSP external/mesa3d via ./build-mesa.sh.
+//
+// Runtime layout on /vendor:
+//   /vendor/lib{,64}/libgallium_dri.so          (SP-HAL search path /vendor/${LIB})
+//   /vendor/lib{,64}/egl/libEGL_mesa.so         (ro.hardware.egl=mesa)
+//   /vendor/lib{,64}/egl/libGLESv1_CM_mesa.so
+//   /vendor/lib{,64}/egl/libGLESv2_mesa.so
+//
+
+cc_prebuilt_library_shared {
+    name: "libgallium_dri",
+    owner: "mesa",
+    vendor: true,
+    compile_multilib: "both",
+    strip: {
+        none: true,
+    },
+    check_elf_files: true,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["arm64/libgallium_dri.so"],
+        },
+        arm: {
+            srcs: ["arm/libgallium_dri.so"],
+        },
+    },
+    shared_libs: [
+        "libcutils",
+        "libdrm",
+        "liblog",
+        "libsync",
+        "libz",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libEGL_mesa",
+    owner: "mesa",
+    vendor: true,
+    relative_install_path: "egl",
+    compile_multilib: "both",
+    strip: {
+        none: true,
+    },
+    check_elf_files: true,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["arm64/libEGL_mesa.so"],
+        },
+        arm: {
+            srcs: ["arm/libEGL_mesa.so"],
+        },
+    },
+    shared_libs: [
+        "libcutils",
+        "libdrm",
+        "libgallium_dri",
+        "libhardware",
+        "liblog",
+        "libnativewindow",
+        "libsync",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libGLESv1_CM_mesa",
+    owner: "mesa",
+    vendor: true,
+    relative_install_path: "egl",
+    compile_multilib: "both",
+    strip: {
+        none: true,
+    },
+    check_elf_files: true,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["arm64/libGLESv1_CM_mesa.so"],
+        },
+        arm: {
+            srcs: ["arm/libGLESv1_CM_mesa.so"],
+        },
+    },
+    shared_libs: [
+        "libgallium_dri",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libGLESv2_mesa",
+    owner: "mesa",
+    vendor: true,
+    relative_install_path: "egl",
+    compile_multilib: "both",
+    strip: {
+        none: true,
+    },
+    check_elf_files: true,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["arm64/libGLESv2_mesa.so"],
+        },
+        arm: {
+            srcs: ["arm/libGLESv2_mesa.so"],
+        },
+    },
+    shared_libs: [
+        "libgallium_dri",
+    ],
+}
