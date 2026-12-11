@@ -1,0 +1,71 @@
+//
+// Copyright (C) 2026 Meizu PRO 5 Mainline Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Trustonic MobiCore (t-base 302A) userspace TEE binaries extracted from
+// official Meizu PRO 5 Flyme 8.0.5.0A (Android 7.0, AArch64, zero TEXTREL,
+// zero libstlport). mcDriverDaemon carries the same-length 21-byte patch
+// /data/misc/mcRegistry -> /data/vendor/mobicore.
+//
+
+cc_prebuilt_library_shared {
+    name: "libMcClient",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/lib64/libMcClient.so"],
+        },
+    },
+    shared_libs: [
+        "liblog",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libMcRegistry",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/lib64/libMcRegistry.so"],
+        },
+    },
+    shared_libs: [
+        "liblog",
+    ],
+}
+
+cc_prebuilt_binary {
+    name: "mcDriverDaemon",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/bin/mcDriverDaemon"],
+        },
+    },
+    shared_libs: [
+        "libMcClient",
+        "libMcRegistry",
+        "liblog",
+    ],
+}

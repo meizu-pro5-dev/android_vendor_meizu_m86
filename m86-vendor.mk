@@ -18,3 +18,22 @@ PRODUCT_COPY_FILES += \
     $(VENDOR_PATH)/vendor/firmware/brcm/BCM4349B1.hcd:$(TARGET_COPY_OUT_VENDOR)/firmware/brcm/BCM4349B1.hcd \
     $(VENDOR_PATH)/vendor/firmware/s5p-mfc-v9.fw:$(TARGET_COPY_OUT_VENDOR)/firmware/s5p-mfc-v9.fw \
     $(VENDOR_PATH)/vendor/firmware/audience-es705-fw.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/audience-es705-fw.bin
+
+# Trustonic MobiCore (t-base 302A) Flyme 8.0.5.0A signed Trustlets & Secure Drivers (MCLF, non-ELF)
+#   020a...drbin : Exynos SecDrv (TZASC / SSS / HDCP / secmem)
+#   0401...tlbin : FPC1150B Fingerprint TA (fpc_android_sw23.0.0, HAT-capable)
+#   0402...tlbin : DrTemplate driver
+#   0702...tlbin : Exynos Secure SPI4 + PDMA1 driver
+#   07061000.tlbin: tlTeeGatekeeper (Gatekeeper 1.0 + TrustZone keymaster1 HMAC)
+PRODUCT_COPY_FILES += \
+    $(VENDOR_PATH)/vendor/app/mcRegistry/020a0000000000000000000000000000.drbin:$(TARGET_COPY_OUT_VENDOR)/app/mcRegistry/020a0000000000000000000000000000.drbin \
+    $(VENDOR_PATH)/vendor/app/mcRegistry/04010000000000000000000000000000.tlbin:$(TARGET_COPY_OUT_VENDOR)/app/mcRegistry/04010000000000000000000000000000.tlbin \
+    $(VENDOR_PATH)/vendor/app/mcRegistry/04020000000000000000000000000000.tlbin:$(TARGET_COPY_OUT_VENDOR)/app/mcRegistry/04020000000000000000000000000000.tlbin \
+    $(VENDOR_PATH)/vendor/app/mcRegistry/07020000000000000000000000000000.tlbin:$(TARGET_COPY_OUT_VENDOR)/app/mcRegistry/07020000000000000000000000000000.tlbin \
+    $(VENDOR_PATH)/vendor/app/mcRegistry/07061000000000000000000000000000.tlbin:$(TARGET_COPY_OUT_VENDOR)/app/mcRegistry/07061000000000000000000000000000.tlbin
+
+# Trustonic MobiCore 64-bit userspace TEE daemon and libraries (vendor/meizu/m86/proprietary/Android.bp)
+PRODUCT_PACKAGES += \
+    mcDriverDaemon \
+    libMcClient \
+    libMcRegistry
