@@ -69,3 +69,25 @@ cc_prebuilt_binary {
         "liblog",
     ],
 }
+
+cc_prebuilt_library_shared {
+    name: "lib_fpc_tac_shared",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/lib64/lib_fpc_tac_shared.so"],
+        },
+    },
+    shared_libs: [
+        "libMcClient",
+        "libcutils",
+        "liblog",
+    ],
+}

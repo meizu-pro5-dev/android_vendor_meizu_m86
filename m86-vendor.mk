@@ -36,4 +36,5 @@ PRODUCT_COPY_FILES += \
 PRODUCT_PACKAGES += \
     mcDriverDaemon \
     libMcClient \
-    libMcRegistry
+    libMcRegistry \
+    lib_fpc_tac_shared
