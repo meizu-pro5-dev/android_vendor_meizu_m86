@@ -91,3 +91,74 @@ cc_prebuilt_library_shared {
         "liblog",
     ],
 }
+
+//
+// Samsung System LSI Shannon 333 (SIT) RIL & voice audio client libraries
+// extracted from official Meizu PRO 5 Flyme 8.0.5.0A (Android 7.0, AArch64,
+// zero TEXTREL). Unused DT_NEEDED entries (0 imported symbols) are stripped
+// in-place with zero segment/section shifts; libsitril.so's 15 legacy symbols
+// (libsqlite / libsitril-jniif / librilutils_sitril) are collapsed onto
+// libsitril_compat_shim.so.
+//
+
+cc_prebuilt_library_shared {
+    name: "libsitril-client",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/lib64/libsitril-client.so"],
+        },
+    },
+    shared_libs: [
+        "libcutils",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libsitril-audio",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/lib64/libsitril-audio.so"],
+        },
+    },
+    shared_libs: [
+        "libcutils",
+        "liblog",
+        "libsitril-client",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libsitril",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/lib64/libsitril.so"],
+        },
+    },
+    shared_libs: [
+        "libcutils",
+    ],
+}

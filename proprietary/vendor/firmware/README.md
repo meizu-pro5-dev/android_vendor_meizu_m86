@@ -12,7 +12,4 @@ Staged hardware firmware blobs installed into `/vendor/firmware/` by `vendor/mei
 | `brcm/BCM4349B1.hcd` | 71,717 | `251bca632d88281617a6d576136c669e4dab3fe93b7730c9eb39caf852758604` | Stock `sda42/firmware/bcm4349.hcd`; `btbcm` alternate PRO 5 BT rev |
 | `s5p-mfc-v9.fw` | 535,676 | `b1586d938a6999b86992f8960ad5e892c00361ef18026acf154bb7ed6e36772e` | Stock `sda42/firmware/mfc_fw.bin`; `s5p-mfc` v9 (`s5p_mfc.c`) |
 | `audience-es705-fw.bin` | 254,172 | `e0204053532895935f7d163d84391b65faa214cced855052e124dfba0816461d` | Flyme 5.1.5.0 `system/etc/firmware/audience/es705/audience-es705-fw.bin` (`bno:65152`, 19-byte tuning update over `bno:62809`); `snd-soc-es705` (`es705.c`) |
-
-## Deferred (Phase 2)
-
-- **Modem (`Shannon 333`)**: `modem.bin` (35,350,208 B in `sda42/firmware/modem.bin`, deferred to Phase 2 RIL bring-up).
+| `modem.bin` | 35,350,208 | `ea9aef48d9f7590be32249f544c7a9a957d2ab50f4b97711e52249bac689698f` | Flyme 8.0.5.0A `system/vendor/firmware/modem.bin` (`S333_M86_20171221_CHNOPEN_MZt041N`, VoLTE-capable Shannon 333 CP image); `m86-cpboot` (`/dev/spi_boot_link` + `/dev/umts_boot0`) |

@@ -7,7 +7,7 @@
 
 VENDOR_PATH := vendor/meizu/m86/proprietary
 
-# Hardware firmware blobs (Wi-Fi brcmfmac, Bluetooth btbcm, MFC v9, ES705 DSP)
+# Hardware firmware blobs (Wi-Fi brcmfmac, Bluetooth btbcm, MFC v9, ES705 DSP, Shannon 333 CP)
 PRODUCT_COPY_FILES += \
     $(VENDOR_PATH)/vendor/firmware/brcm/brcmfmac43455-pcie.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/brcm/brcmfmac43455-pcie.bin \
     $(VENDOR_PATH)/vendor/firmware/brcm/brcmfmac43455-pcie.txt:$(TARGET_COPY_OUT_VENDOR)/firmware/brcm/brcmfmac43455-pcie.txt \
@@ -17,7 +17,8 @@ PRODUCT_COPY_FILES += \
     $(VENDOR_PATH)/vendor/firmware/brcm/BCM.hcd:$(TARGET_COPY_OUT_VENDOR)/firmware/brcm/BCM.hcd \
     $(VENDOR_PATH)/vendor/firmware/brcm/BCM4349B1.hcd:$(TARGET_COPY_OUT_VENDOR)/firmware/brcm/BCM4349B1.hcd \
     $(VENDOR_PATH)/vendor/firmware/s5p-mfc-v9.fw:$(TARGET_COPY_OUT_VENDOR)/firmware/s5p-mfc-v9.fw \
-    $(VENDOR_PATH)/vendor/firmware/audience-es705-fw.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/audience-es705-fw.bin
+    $(VENDOR_PATH)/vendor/firmware/audience-es705-fw.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/audience-es705-fw.bin \
+    $(VENDOR_PATH)/vendor/firmware/modem.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.bin
 
 # Trustonic MobiCore (t-base 302A) Flyme 8.0.5.0A signed Trustlets & Secure Drivers (MCLF, non-ELF)
 #   020a...drbin : Exynos SecDrv (TZASC / SSS / HDCP / secmem)
@@ -38,3 +39,9 @@ PRODUCT_PACKAGES += \
     libMcClient \
     libMcRegistry \
     lib_fpc_tac_shared
+
+# Shannon 333 (SIT) 64-bit RIL & voice audio client libraries (vendor/meizu/m86/proprietary/Android.bp)
+PRODUCT_PACKAGES += \
+    libsitril \
+    libsitril-client \
+    libsitril-audio
