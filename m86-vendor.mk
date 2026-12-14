@@ -45,3 +45,9 @@ PRODUCT_PACKAGES += \
     libsitril \
     libsitril-client \
     libsitril-audio
+
+# Broadcom BCM47531 64-bit GPS daemon, legacy HAL, and RIL GPS helper (vendor/meizu/m86/proprietary/Android.bp)
+PRODUCT_PACKAGES += \
+    gpsd \
+    gps.default \
+    libsitril-gps

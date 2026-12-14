@@ -162,3 +162,75 @@ cc_prebuilt_library_shared {
         "libcutils",
     ],
 }
+
+// Broadcom BCM47531 64-bit GPS daemon, legacy HAL, and RIL GPS helper
+// extracted from official Meizu PRO 5 Flyme 8.0.5.0A (Android 7.0, AArch64,
+// zero TEXTREL). Paths patched in-place to /data/vendor/gps & /vendor/etc/gps.conf;
+// gpsd links libgps_compat_shim.so first in DT_NEEDED.
+cc_prebuilt_binary {
+    name: "gpsd",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/bin/gpsd"],
+        },
+    },
+    shared_libs: [
+        "liblog",
+        "libssl",
+        "libcrypto",
+        "libutils",
+        "libcutils",
+        "libhardware_legacy",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "gps.default",
+    relative_install_path: "hw",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/lib64/hw/gps.default.so"],
+        },
+    },
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libsitril-gps",
+    owner: "meizu",
+    vendor: true,
+    compile_multilib: "64",
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+    ignore_max_page_size: true,
+    arch: {
+        arm64: {
+            srcs: ["vendor/lib64/libsitril-gps.so"],
+        },
+    },
+    shared_libs: [
+        "liblog",
+    ],
+}
