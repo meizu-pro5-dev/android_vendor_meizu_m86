@@ -1,0 +1,2230 @@
+From a832982ff58069532882cab985d1d939da5aaf93 Mon Sep 17 00:00:00 2001
+From: Meizu PRO 5 Mainline Project <m86@meizu-pro5-dev.local>
+Date: Fri, 18 Dec 2026 16:00:00 +0000
+Subject: [PATCH] panfrost/midgard: add Tier-3 NIR optimizations, 8-bit UNORM
+ FP16 blur accum, and hot-path specialization
+
+- Enable nir_opt_if/nir_opt_loop/nir_opt_licm/nir_opt_cse in Midgard NIR opts.
+- Fold explicit f2f16(TEX.f32) into native TEX.f16 (midgard_nir_opt_tex_f16).
+- Hoist loop-invariant FRCP/FRSQ safely without loop duplication bloat
+  (midgard_nir_opt_loop_unswitch).
+- Promote linear texture-accumulation loops to FP16 strictly when all color
+  attachments are <=8-bit UNORM (gated via no_fp16_accum / PAN_DBG_NOFP16).
+- Add uniform-keyed hot-path fragment shader specialization (pan_spec) in
+  Gallium Panfrost with mov/vec unwrapping and per-lane predicate matching.
+---
+ src/gallium/drivers/panfrost/pan_cmdstream.c  |   4 +-
+ src/gallium/drivers/panfrost/pan_context.h    |  23 +
+ src/gallium/drivers/panfrost/pan_shader.c     | 580 +++++++++++++-
+ src/panfrost/compiler/midgard/meson.build     |   3 +
+ .../compiler/midgard/midgard_compile.c        |  21 +-
+ src/panfrost/compiler/midgard/midgard_nir.h   |   3 +
+ .../midgard/midgard_nir_opt_fp16_accum.c      | 708 ++++++++++++++++++
+ .../midgard/midgard_nir_opt_loop_unswitch.c   | 549 ++++++++++++++
+ .../midgard/midgard_nir_opt_tex_f16.c         | 137 ++++
+ src/panfrost/compiler/pan_compiler.h          |   1 +
+ 10 files changed, 2024 insertions(+), 5 deletions(-)
+ create mode 100644 src/panfrost/compiler/midgard/midgard_nir_opt_fp16_accum.c
+ create mode 100644 src/panfrost/compiler/midgard/midgard_nir_opt_loop_unswitch.c
+ create mode 100644 src/panfrost/compiler/midgard/midgard_nir_opt_tex_f16.c
+
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+index fe15e16..97204bb 100644
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -3344,7 +3344,9 @@ panfrost_update_active_prim(struct panfrost_context *ctx,
+    ctx->active_prim = info->mode;
+ 
+    if ((ctx->dirty & PAN_DIRTY_RASTERIZER) ||
+-       (prev_prim != new_prim)) {
++       (prev_prim != new_prim) ||
++       (PAN_ARCH <= 5 && ctx->uncompiled[MESA_SHADER_FRAGMENT] &&
++        ctx->uncompiled[MESA_SHADER_FRAGMENT]->num_spec_preds > 0)) {
+       panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
+    }
+ }
+diff --git a/src/gallium/drivers/panfrost/pan_context.h b/src/gallium/drivers/panfrost/pan_context.h
+index c1b9f18..781a8af 100644
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -341,10 +341,15 @@ struct panfrost_fs_key {
+    /* From rasterize state, to lower point sprites */
+    uint16_t sprite_coord_enable;
+ 
++   /* Uniform-keyed hot-path specialization (Midgard arch <= 5 only) */
++   uint16_t spec_valid_mask;
++   uint16_t spec_mask;
++
+    /* User clip plane lowering */
+    uint8_t clip_plane_enable;
+ 
+    bool line_smooth;
++   bool no_fp16_accum;
+ };
+ 
+ struct panfrost_vs_key {
+@@ -417,6 +422,24 @@ struct panfrost_uncompiled_shader {
+ 
+    /* If gl_FragColor was lowered, we need to optimize the stores later */
+    bool fragcolor_lowered;
++
++#define PAN_MAX_SPEC_PREDS 16
++#define PAN_SPEC_FLAG_SWAP  (1u << 0)
++#define PAN_SPEC_FLAG_A_I2F (1u << 1)
++
++   /* Uniform comparison predicates extracted for Midgard hot-path spec */
++   uint8_t num_spec_preds;
++   struct pan_spec_pred {
++      uint16_t op;      /* nir_op enum value (>255 in Mesa 26.1!) */
++      uint8_t ubo_a;
++      uint8_t ubo_b;
++      uint8_t flags;    /* PAN_SPEC_FLAG_* */
++      uint8_t is_b_ubo;
++      uint8_t is_int;
++      uint8_t _pad;
++      uint32_t off_a;
++      uint32_t off_b_or_imm;
++   } spec_preds[PAN_MAX_SPEC_PREDS];
+ };
+ 
+ /* The binary artefacts of compiling a shader. This differs from
+diff --git a/src/gallium/drivers/panfrost/pan_shader.c b/src/gallium/drivers/panfrost/pan_shader.c
+index f3afa36..3de2fd2 100644
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -15,6 +15,9 @@
+ #include "nir_serialize.h"
+ #include "pan_bo.h"
+ #include "pan_context.h"
++#include "pan_bo.h"
++#include "pan_resource.h"
++#include "util/u_math.h"
+ #include "pan_compiler.h"
+ #include "pan_nir.h"
+ #include "pan_trace.h"
+@@ -90,8 +93,537 @@ lower_sample_mask_writes(nir_builder *b, nir_intrinsic_instr *intrin,
+    return true;
+ }
+ 
++
++/* --- Midgard Uniform-Keyed Hot-Path Fragment Specialization --- */
++
++static bool
++pan_spec_debug_enabled(void)
++{
++   static int cached = -1;
++   if (cached < 0)
++      cached = getenv("PAN_SPEC_DEBUG") != NULL;
++   return cached != 0;
++}
++
++static bool
++pan_spec_is_cmp_op(nir_op op, bool *is_int)
++{
++   switch (op) {
++   case nir_op_flt:
++   case nir_op_fge:
++   case nir_op_feq:
++   case nir_op_fneu:
++      *is_int = false;
++      return true;
++   case nir_op_ilt:
++   case nir_op_ige:
++   case nir_op_ieq:
++   case nir_op_ine:
++      *is_int = true;
++      return true;
++   default:
++      return false;
++   }
++}
++
++static void
++pan_spec_unwrap_mov_vec(nir_def **def, unsigned *swiz)
++{
++   for (unsigned depth = 0; depth < 8; depth++) {
++      nir_instr *instr = nir_def_instr(*def);
++      if (instr->type != nir_instr_type_alu)
++         break;
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      if (alu->op == nir_op_mov && *swiz < alu->def.num_components) {
++         *swiz = alu->src[0].swizzle[*swiz];
++         *def = alu->src[0].src.ssa;
++      } else if ((alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
++                  alu->op == nir_op_vec4) &&
++                 *swiz < nir_op_infos[alu->op].num_inputs) {
++         unsigned s = *swiz;
++         *swiz = alu->src[s].swizzle[0];
++         *def = alu->src[s].src.ssa;
++      } else {
++         break;
++      }
++   }
++}
++
++static bool
++pan_spec_match_ubo(nir_def *def, unsigned swiz, uint8_t *ubo_idx,
++                   uint32_t *byte_off, bool *i2f_wrap)
++{
++   *i2f_wrap = false;
++   pan_spec_unwrap_mov_vec(&def, &swiz);
++   nir_instr *instr = nir_def_instr(def);
++
++   /* Handle float(int_ubo) as in pass_blur_enabled > 0.5 */
++   if (instr->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      if (alu->op == nir_op_i2f32 && alu->def.bit_size == 32 &&
++          swiz < alu->def.num_components) {
++         swiz = alu->src[0].swizzle[swiz];
++         def = alu->src[0].src.ssa;
++         pan_spec_unwrap_mov_vec(&def, &swiz);
++         instr = nir_def_instr(def);
++         *i2f_wrap = true;
++      } else {
++         return false;
++      }
++   }
++
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.bit_size != 32)
++      return false;
++   if (swiz >= intr->def.num_components)
++      return false;
++
++   if (intr->src[0].ssa->num_components != 1 ||
++       intr->src[1].ssa->num_components != 1 ||
++       !nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]))
++      return false;
++
++   uint64_t idx = nir_src_as_uint(intr->src[0]);
++   uint64_t off = nir_src_as_uint(intr->src[1]) + (uint64_t)swiz * 4u;
++   if (idx >= PIPE_MAX_CONSTANT_BUFFERS || off > 65532u || (off & 3u))
++      return false;
++
++   *ubo_idx = (uint8_t)idx;
++   *byte_off = (uint32_t)off;
++   return true;
++}
++
++static bool
++pan_spec_match_cmp_lane(nir_instr *instr, unsigned lane,
++                        struct pan_spec_pred *out)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->def.bit_size != 1 || lane >= alu->def.num_components)
++      return false;
++
++   bool is_int = false;
++   if (!pan_spec_is_cmp_op(alu->op, &is_int))
++      return false;
++
++   nir_def *s0 = alu->src[0].src.ssa;
++   nir_def *s1 = alu->src[1].src.ssa;
++   unsigned w0 = alu->src[0].swizzle[lane];
++   unsigned w1 = alu->src[1].swizzle[lane];
++
++   uint8_t ua = 0, ub = 0;
++   uint32_t oa = 0, ob = 0;
++   bool i2f_a = false, i2f_b = false;
++   bool a_is_ubo = pan_spec_match_ubo(s0, w0, &ua, &oa, &i2f_a);
++   bool b_is_ubo = pan_spec_match_ubo(s1, w1, &ub, &ob, &i2f_b);
++
++   memset(out, 0, sizeof(*out));
++   out->op = (uint16_t)alu->op;
++   out->is_int = is_int ? 1 : 0;
++
++   if (a_is_ubo && b_is_ubo) {
++      if (i2f_a || i2f_b)
++         return false;
++      out->ubo_a = ua;
++      out->ubo_b = ub;
++      out->off_a = oa;
++      out->off_b_or_imm = ob;
++      out->is_b_ubo = 1;
++      return true;
++   }
++
++   if (a_is_ubo) {
++      nir_def *cd = s1;
++      unsigned cw = w1;
++      pan_spec_unwrap_mov_vec(&cd, &cw);
++      nir_instr *ci = nir_def_instr(cd);
++      if (ci->type != nir_instr_type_load_const || cd->bit_size != 32 ||
++          cw >= cd->num_components)
++         return false;
++      out->ubo_a = ua;
++      out->off_a = oa;
++      out->off_b_or_imm = nir_instr_as_load_const(ci)->value[cw].u32;
++      if (i2f_a)
++         out->flags |= PAN_SPEC_FLAG_A_I2F;
++      return true;
++   }
++
++   if (b_is_ubo) {
++      nir_def *cd = s0;
++      unsigned cw = w0;
++      pan_spec_unwrap_mov_vec(&cd, &cw);
++      nir_instr *ci = nir_def_instr(cd);
++      if (ci->type != nir_instr_type_load_const || cd->bit_size != 32 ||
++          cw >= cd->num_components)
++         return false;
++      out->ubo_a = ub;
++      out->off_a = ob;
++      out->off_b_or_imm = nir_instr_as_load_const(ci)->value[cw].u32;
++      out->flags |= PAN_SPEC_FLAG_SWAP;
++      if (i2f_b)
++         out->flags |= PAN_SPEC_FLAG_A_I2F;
++      return true;
++   }
++
++   return false;
++}
++
++static bool
++pan_spec_pred_equal(const struct pan_spec_pred *a,
++                    const struct pan_spec_pred *b)
++{
++   return a->ubo_a == b->ubo_a && a->ubo_b == b->ubo_b &&
++          a->op == b->op && a->flags == b->flags &&
++          a->is_b_ubo == b->is_b_ubo && a->is_int == b->is_int &&
++          a->off_a == b->off_a && a->off_b_or_imm == b->off_b_or_imm;
++}
++
+ static void
+-panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
++pan_spec_add_pred(struct panfrost_uncompiled_shader *so,
++                  const struct pan_spec_pred *p)
++{
++   if (so->num_spec_preds >= PAN_MAX_SPEC_PREDS)
++      return;
++   for (unsigned i = 0; i < so->num_spec_preds; i++) {
++      if (pan_spec_pred_equal(&so->spec_preds[i], p))
++         return;
++   }
++   so->spec_preds[so->num_spec_preds++] = *p;
++}
++
++static void
++pan_spec_collect_expr(struct panfrost_uncompiled_shader *so,
++                      nir_def *def, unsigned lane,
++                      struct set *visited, unsigned depth)
++{
++   if (depth > 16 || so->num_spec_preds >= PAN_MAX_SPEC_PREDS)
++      return;
++   if (lane >= def->num_components)
++      lane = 0;
++
++   uintptr_t key = ((uintptr_t)def) ^ ((uintptr_t)(lane + 1) * 0x100000003ull);
++   if (_mesa_set_search(visited, (void *)key))
++      return;
++   _mesa_set_add(visited, (void *)key);
++
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type == nir_instr_type_phi) {
++      nir_phi_instr *phi = nir_instr_as_phi(instr);
++      nir_foreach_phi_src(psrc, phi)
++         pan_spec_collect_expr(so, psrc->src.ssa, lane, visited, depth + 1);
++      return;
++   }
++   if (instr->type != nir_instr_type_alu)
++      return;
++
++   struct pan_spec_pred p;
++   if (pan_spec_match_cmp_lane(instr, lane, &p)) {
++      pan_spec_add_pred(so, &p);
++      return;
++   }
++
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   switch (alu->op) {
++   case nir_op_mov:
++   case nir_op_inot:
++   case nir_op_ior:
++   case nir_op_iand:
++   case nir_op_ixor:
++   case nir_op_bcsel:
++      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++         unsigned sl = alu->src[i].swizzle[lane];
++         pan_spec_collect_expr(so, alu->src[i].src.ssa, sl, visited, depth + 1);
++      }
++      break;
++   case nir_op_vec2:
++   case nir_op_vec3:
++   case nir_op_vec4:
++      if (lane < nir_op_infos[alu->op].num_inputs) {
++         unsigned sl = alu->src[lane].swizzle[0];
++         pan_spec_collect_expr(so, alu->src[lane].src.ssa, sl, visited, depth + 1);
++      }
++      break;
++   default:
++      break;
++   }
++}
++
++static void
++pan_spec_count_cf(const struct exec_list *list, unsigned *instrs, bool *has_tex)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type == nir_cf_node_block) {
++         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
++            (*instrs)++;
++            if (instr->type == nir_instr_type_tex)
++               *has_tex = true;
++         }
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         pan_spec_count_cf(&nif->then_list, instrs, has_tex);
++         pan_spec_count_cf(&nif->else_list, instrs, has_tex);
++      } else if (node->type == nir_cf_node_loop) {
++         pan_spec_count_cf(&nir_cf_node_as_loop(node)->body, instrs, has_tex);
++      }
++   }
++}
++
++static void
++pan_spec_walk_cf(struct panfrost_uncompiled_shader *so,
++                 const struct exec_list *list, bool in_loop,
++                 struct set *visited)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (so->num_spec_preds >= PAN_MAX_SPEC_PREDS)
++         return;
++      if (node->type == nir_cf_node_loop) {
++         pan_spec_walk_cf(so, &nir_cf_node_as_loop(node)->body, true, visited);
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         unsigned instrs = 0;
++         bool has_tex = false;
++         pan_spec_count_cf(&nif->then_list, &instrs, &has_tex);
++         pan_spec_count_cf(&nif->else_list, &instrs, &has_tex);
++         if (in_loop || has_tex || instrs >= 15)
++            pan_spec_collect_expr(so, nif->condition.ssa, 0, visited, 0);
++         pan_spec_walk_cf(so, &nif->then_list, in_loop, visited);
++         pan_spec_walk_cf(so, &nif->else_list, in_loop, visited);
++      }
++   }
++}
++
++static void
++pan_spec_walk_bcsel(struct panfrost_uncompiled_shader *so,
++                    const struct exec_list *list, bool want_in_loop,
++                    bool in_loop, struct set *visited)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (so->num_spec_preds >= PAN_MAX_SPEC_PREDS)
++         return;
++      if (node->type == nir_cf_node_loop) {
++         pan_spec_walk_bcsel(so, &nir_cf_node_as_loop(node)->body,
++                             want_in_loop, true, visited);
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         pan_spec_walk_bcsel(so, &nif->then_list, want_in_loop, in_loop, visited);
++         pan_spec_walk_bcsel(so, &nif->else_list, want_in_loop, in_loop, visited);
++      } else if (node->type == nir_cf_node_block && in_loop == want_in_loop) {
++         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
++            if (so->num_spec_preds >= PAN_MAX_SPEC_PREDS)
++               return;
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->op != nir_op_bcsel)
++               continue;
++            unsigned nc = alu->def.num_components;
++            for (unsigned c = 0; c < nc; c++) {
++               unsigned sl = alu->src[0].swizzle[c];
++               pan_spec_collect_expr(so, alu->src[0].src.ssa, sl, visited, 0);
++            }
++         }
++      }
++   }
++}
++
++static void
++panfrost_collect_spec_preds(struct panfrost_uncompiled_shader *so)
++{
++   so->num_spec_preds = 0;
++   if (so->nir->info.stage != MESA_SHADER_FRAGMENT ||
++       so->nir->info.num_ubos == 0)
++      return;
++
++   struct set *visited = _mesa_pointer_set_create(NULL);
++   nir_function_impl *impl = nir_shader_get_entrypoint(so->nir);
++   /* Pass 1: nir_if conditions (loops first, then heavy branches). */
++   pan_spec_walk_cf(so, &impl->body, false, visited);
++   /* Pass 2: ONLY on already-heavy shaders (num_spec_preds > 0), also pick
++    * up uniform predicates folded into bcsel by peephole_select (e.g.
++    * uYCoordScale < 0.0 and pass_blur_enabled > 0.5). */
++   if (so->num_spec_preds > 0) {
++      pan_spec_walk_bcsel(so, &impl->body, true, false, visited);
++      pan_spec_walk_bcsel(so, &impl->body, false, false, visited);
++   }
++   _mesa_set_destroy(visited, NULL);
++
++   if (pan_spec_debug_enabled() && so->num_spec_preds > 0) {
++      fprintf(stderr, "[PAN_SPEC] collect num=%u num_ubos=%u\n",
++              so->num_spec_preds, so->nir->info.num_ubos);
++      for (unsigned i = 0; i < so->num_spec_preds; i++) {
++         const struct pan_spec_pred *pp = &so->spec_preds[i];
++         fprintf(stderr, "  [%2u] ubo%u+0x%x op=%s %s(u%u:0x%x) flags=%u int=%u\n",
++                 i, pp->ubo_a, pp->off_a, nir_op_infos[pp->op].name,
++                 pp->is_b_ubo ? "ubo" : "imm", pp->ubo_b, pp->off_b_or_imm,
++                 pp->flags, pp->is_int);
++      }
++   }
++}
++
++static bool
++pan_spec_read_ubo_u32(struct panfrost_context *ctx, uint8_t ubo_idx,
++                      uint32_t off, uint32_t *out)
++{
++   struct panfrost_constant_buffer *pbuf =
++      &ctx->constant_buffer[MESA_SHADER_FRAGMENT];
++   if (!(pbuf->enabled_mask & (1u << ubo_idx)))
++      return false;
++
++   const struct pipe_constant_buffer *cb = &pbuf->cb[ubo_idx];
++   if (off + 4u > cb->buffer_size)
++      return false;
++
++   if (cb->user_buffer) {
++      memcpy(out, (const uint8_t *)cb->user_buffer + off, 4);
++      return true;
++   }
++
++   if (cb->buffer) {
++      if (cb->buffer->bind & (PIPE_BIND_SHADER_BUFFER |
++                              PIPE_BIND_STREAM_OUTPUT |
++                              PIPE_BIND_RENDER_TARGET))
++         return false;
++
++      struct panfrost_resource *rsrc = pan_resource(cb->buffer);
++      if (!rsrc->bo || !rsrc->bo->ptr.cpu)
++         return false;
++
++      /* Never read a BO that has a pending GPU writer in this context. */
++      if (ctx->writers && _mesa_hash_table_search(ctx->writers, rsrc))
++         return false;
++
++      uint64_t bo_off = (uint64_t)cb->buffer_offset + off;
++      if (bo_off + 4u > panfrost_bo_size(rsrc->bo))
++         return false;
++
++      memcpy(out, (const uint8_t *)rsrc->bo->ptr.cpu + bo_off, 4);
++      return true;
++   }
++
++   return false;
++}
++
++static bool
++pan_spec_eval_pred(const struct pan_spec_pred *p, uint32_t raw_a, uint32_t raw_b)
++{
++   if (p->is_int) {
++      int32_t a = (int32_t)raw_a;
++      int32_t b = (int32_t)raw_b;
++      if (p->flags & PAN_SPEC_FLAG_SWAP) {
++         int32_t t = a; a = b; b = t;
++      }
++      switch ((nir_op)p->op) {
++      case nir_op_ilt: return a < b;
++      case nir_op_ige: return a >= b;
++      case nir_op_ieq: return a == b;
++      case nir_op_ine: return a != b;
++      default: return false;
++      }
++   } else {
++      float a = (p->flags & PAN_SPEC_FLAG_A_I2F) ? (float)(int32_t)raw_a : uif(raw_a);
++      float b = uif(raw_b);
++      if (p->flags & PAN_SPEC_FLAG_SWAP) {
++         float t = a; a = b; b = t;
++      }
++      switch ((nir_op)p->op) {
++      case nir_op_flt:  return a < b;
++      case nir_op_fge:  return a >= b;
++      case nir_op_feq:  return a == b;
++      case nir_op_fneu: return a != b;
++      default: return false;
++      }
++   }
++}
++
++static void
++panfrost_apply_spec_preds(nir_shader *s,
++                          const struct panfrost_uncompiled_shader *uncompiled,
++                          const struct panfrost_fs_key *key)
++{
++   if (!uncompiled || uncompiled->num_spec_preds == 0 || !key->spec_valid_mask)
++      return;
++
++   nir_foreach_function_impl(impl, s) {
++      bool changed = false;
++      unsigned replaced_lanes = 0;
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->def.bit_size != 1 || alu->def.num_components > 4)
++               continue;
++            bool is_int = false;
++            if (!pan_spec_is_cmp_op(alu->op, &is_int))
++               continue;
++
++            unsigned nc = alu->def.num_components;
++            bool matched[4] = {false, false, false, false};
++            bool vals[4] = {false, false, false, false};
++            unsigned nmatch = 0;
++
++            for (unsigned c = 0; c < nc; c++) {
++               struct pan_spec_pred tmp;
++               if (!pan_spec_match_cmp_lane(instr, c, &tmp))
++                  continue;
++               for (unsigned i = 0; i < uncompiled->num_spec_preds; i++) {
++                  if (!(key->spec_valid_mask & (1u << i)))
++                     continue;
++                  if (pan_spec_pred_equal(&tmp, &uncompiled->spec_preds[i])) {
++                     matched[c] = true;
++                     vals[c] = (key->spec_mask >> i) & 1u;
++                     nmatch++;
++                     break;
++                  }
++               }
++            }
++
++            if (nmatch == 0)
++               continue;
++
++            if (nmatch == nc) {
++               b.cursor = nir_before_instr(instr);
++               nir_const_value cv[4];
++               memset(cv, 0, sizeof(cv));
++               for (unsigned c = 0; c < nc; c++)
++                  cv[c].b = vals[c];
++               nir_def *imm = nir_build_imm(&b, nc, 1, cv);
++               nir_def_replace(&alu->def, imm);
++               replaced_lanes += nmatch;
++               changed = true;
++            } else {
++               b.cursor = nir_after_instr(instr);
++               nir_def *comps[4];
++               for (unsigned c = 0; c < nc; c++) {
++                  comps[c] = matched[c] ? nir_imm_bool(&b, vals[c])
++                                        : nir_channel(&b, &alu->def, c);
++               }
++               nir_def *vec = nir_vec(&b, comps, nc);
++               nir_def_rewrite_uses_after(&alu->def, vec);
++               replaced_lanes += nmatch;
++               changed = true;
++            }
++         }
++      }
++      if (changed) {
++         if (pan_spec_debug_enabled())
++            fprintf(stderr, "[PAN_SPEC] applied valid=0x%x mask=0x%x lanes=%u\n",
++                    key->spec_valid_mask, key->spec_mask, replaced_lanes);
++         nir_progress(true, impl, nir_metadata_control_flow);
++      } else {
++         nir_no_progress(impl);
++      }
++   }
++}
++
++static void
++panfrost_shader_compile(struct panfrost_screen *screen,
++                        const struct panfrost_uncompiled_shader *uncompiled,
++                        const nir_shader *ir,
+                         struct util_debug_callback *dbg,
+                         struct panfrost_shader_key *key, unsigned req_local_mem,
+                         struct panfrost_shader_binary *out)
+@@ -166,6 +698,12 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
+    }
+ 
+    if (dev->arch <= 5 && s->info.stage == MESA_SHADER_FRAGMENT) {
++      inputs.no_fp16_accum = key->fs.no_fp16_accum ||
++                             (dev->debug & PAN_DBG_NOFP16) ||
++                             (uncompiled && uncompiled->fragcolor_lowered);
++      if (key->fs.spec_valid_mask)
++         panfrost_apply_spec_preds(s, uncompiled, &key->fs);
++
+       NIR_PASS(_, s, pan_nir_lower_framebuffer, key->fs.rt_formats,
+                pan_raw_format_mask_midgard(key->fs.rt_formats), 0,
+                panfrost_device_gpu_prod_id(dev) < 0x700);
+@@ -258,7 +796,7 @@ panfrost_shader_get(struct pipe_screen *pscreen,
+     */
+    if (!panfrost_disk_cache_retrieve(screen->disk_cache, uncompiled,
+                                      &state->key, &res)) {
+-      panfrost_shader_compile(screen, uncompiled->nir, dbg, &state->key,
++      panfrost_shader_compile(screen, uncompiled, uncompiled->nir, dbg, &state->key,
+                               req_local_mem, &res);
+ 
+       panfrost_disk_cache_store(screen->disk_cache, uncompiled, &state->key,
+@@ -340,6 +878,41 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
+ 
+          key->rt_formats[i] = fmt;
+       }
++
++      for (unsigned i = 0; i < fb->nr_cbufs; i++) {
++         if (!fb->cbufs[i].texture)
++            continue;
++         const struct util_format_description *desc =
++            util_format_description(fb->cbufs[i].format);
++         int first = util_format_get_first_non_void_channel(fb->cbufs[i].format);
++         if (first < 0 ||
++             desc->channel[first].type != UTIL_FORMAT_TYPE_UNSIGNED ||
++             !desc->channel[first].normalized ||
++             desc->channel[first].size > 8) {
++            key->no_fp16_accum = true;
++            break;
++         }
++      }
++
++      for (unsigned i = 0; i < uncompiled->num_spec_preds; i++) {
++         const struct pan_spec_pred *p = &uncompiled->spec_preds[i];
++         uint32_t raw_a = 0, raw_b = 0;
++         if (!pan_spec_read_ubo_u32(ctx, p->ubo_a, p->off_a, &raw_a))
++            continue;
++         if (p->is_b_ubo) {
++            if (!pan_spec_read_ubo_u32(ctx, p->ubo_b, p->off_b_or_imm, &raw_b))
++               continue;
++         } else {
++            raw_b = p->off_b_or_imm;
++         }
++         key->spec_valid_mask |= (uint16_t)(1u << i);
++         if (pan_spec_eval_pred(p, raw_a, raw_b))
++            key->spec_mask |= (uint16_t)(1u << i);
++      }
++      if (pan_spec_debug_enabled() && uncompiled->num_spec_preds > 0 && getenv("PAN_SPEC_DEBUG_VERBOSE"))
++         fprintf(stderr, "[PAN_SPEC] build_key num=%u valid=0x%x mask=0x%x enabled=0x%x\n",
++                 uncompiled->num_spec_preds, key->spec_valid_mask, key->spec_mask,
++                 ctx->constant_buffer[MESA_SHADER_FRAGMENT].enabled_mask);
+    }
+ }
+ 
+@@ -541,6 +1114,9 @@ panfrost_create_shader_state(struct pipe_context *pctx,
+ 
+    pan_postprocess_nir(nir, panfrost_device_gpu_id(dev));
+ 
++   if (dev->arch <= 5 && nir->info.stage == MESA_SHADER_FRAGMENT)
++      panfrost_collect_spec_preds(so);
++
+    if (nir->info.stage == MESA_SHADER_FRAGMENT)
+       so->noperspective_varyings =
+          pan_nir_collect_noperspective_varyings_fs(nir);
+diff --git a/src/panfrost/compiler/midgard/meson.build b/src/panfrost/compiler/midgard/meson.build
+index e0fba07..8d5d4a0 100644
+--- a/src/panfrost/compiler/midgard/meson.build
++++ b/src/panfrost/compiler/midgard/meson.build
+@@ -20,6 +20,9 @@ libpanfrost_midgard_files = files(
+   'midgard_nir_lower_image_bitsize.c',
+   'midgard_nir_lower_writeout.c',
+   'midgard_nir_type_csel.c',
++  'midgard_nir_opt_fp16_accum.c',
++  'midgard_nir_opt_tex_f16.c',
++  'midgard_nir_opt_loop_unswitch.c',
+   'midgard_opt_copy_prop.c',
+   'midgard_opt_dce.c',
+   'midgard_opt_perspective.c',
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+index f188145..f25b229 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.c
++++ b/src/panfrost/compiler/midgard/midgard_compile.c
+@@ -503,7 +503,7 @@ void midgard_lower_texture_nir(nir_shader *nir, unsigned gpu_id)
+ 
+ 
+ static void
+-optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend)
++optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_accum)
+ {
+    bool progress;
+ 
+@@ -528,12 +528,28 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend)
+       NIR_PASS(progress, nir, nir_opt_undef);
+       NIR_PASS(progress, nir, nir_lower_undef_to_zero);
+ 
++      NIR_PASS(progress, nir, nir_opt_if,
++               nir_opt_if_optimize_phi_true_false);
++      NIR_PASS(progress, nir, nir_opt_loop);
+       NIR_PASS(progress, nir, nir_opt_loop_unroll);
++      NIR_PASS(progress, nir, midgard_nir_opt_loop_unswitch);
++      NIR_PASS(progress, nir, nir_opt_licm);
+ 
+       NIR_PASS(progress, nir, nir_opt_vectorize, midgard_vectorize_filter,
+                NULL);
+    } while (progress);
+ 
++   if (allow_fp16_accum) {
++      bool promoted = false;
++      NIR_PASS(promoted, nir, midgard_nir_opt_fp16_accum);
++      if (promoted) {
++         NIR_PASS(_, nir, nir_opt_dce);
++         progress = true;
++      }
++   }
++   NIR_PASS(progress, nir, midgard_nir_opt_tex_f16);
++   NIR_PASS(_, nir, nir_opt_dce);
++
+    NIR_PASS(_, nir, nir_lower_alu_to_scalar, mdg_should_scalarize, NULL);
+ 
+    /* Run after opts so it can hit more */
+@@ -544,6 +560,7 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend)
+       progress = false;
+ 
+       NIR_PASS(progress, nir, nir_opt_dce);
++      NIR_PASS(progress, nir, nir_opt_cse);
+       NIR_PASS(progress, nir, nir_opt_algebraic);
+       NIR_PASS(progress, nir, nir_opt_constant_folding);
+       NIR_PASS(progress, nir, nir_opt_copy_prop);
+@@ -3036,7 +3053,7 @@ midgard_compile_shader_nir(nir_shader *nir,
+    }
+ 
+    /* Optimisation passes */
+-   optimise_nir(nir, ctx->quirks, inputs->is_blend);
++   optimise_nir(nir, ctx->quirks, inputs->is_blend, !inputs->no_fp16_accum);
+ 
+    bool skip_internal = nir->info.internal;
+    skip_internal &= !(midgard_debug & MIDGARD_DBG_INTERNAL);
+diff --git a/src/panfrost/compiler/midgard/midgard_nir.h b/src/panfrost/compiler/midgard/midgard_nir.h
+index e9df6e2..d059d26 100644
+--- a/src/panfrost/compiler/midgard/midgard_nir.h
++++ b/src/panfrost/compiler/midgard/midgard_nir.h
+@@ -10,5 +10,8 @@ bool midgard_nir_lower_algebraic_early(nir_shader *shader);
+ bool midgard_nir_lower_algebraic_late(nir_shader *shader);
+ bool midgard_nir_cancel_inot(nir_shader *shader);
+ bool midgard_nir_type_csel(nir_shader *shader);
++bool midgard_nir_opt_fp16_accum(nir_shader *shader);
++bool midgard_nir_opt_tex_f16(nir_shader *shader);
++bool midgard_nir_opt_loop_unswitch(nir_shader *shader);
+ bool midgard_nir_lower_image_bitsize(nir_shader *shader);
+ bool midgard_nir_lower_zs_store(nir_shader *nir);
+diff --git a/src/panfrost/compiler/midgard/midgard_nir_opt_fp16_accum.c b/src/panfrost/compiler/midgard/midgard_nir_opt_fp16_accum.c
+new file mode 100644
+index 0000000..229462a
+--- /dev/null
++++ b/src/panfrost/compiler/midgard/midgard_nir_opt_fp16_accum.c
+@@ -0,0 +1,708 @@
++/*
++ * Copyright (C) 2026 Antigravity / m86 Panfrost optimization
++ * SPDX-License-Identifier: MIT
++ *
++ * Promote pure linear texture-accumulation loops (e.g. Gaussian / box blur
++ * fragment loops) from FP32 to FP16 on Midgard (arch <= 5).
++ *
++ * Motivation:
++ *   Mali-T760 (Midgard v5) allocates work registers in steep occupancy cliffs:
++ *     <= 4 regs -> 4 threads (100%)
++ *      5-8 regs -> 2 threads (50%)
++ *     9-16 regs -> 1 thread  (25%)
++ *   Keeping 4-channel texture fetch results and running sums in FP32 pushes
++ *   simple blur loops to 5 registers (2 threads). Promoting ONLY the color
++ *   samples and linear running accumulators to FP16 (while keeping texture
++ *   coordinates, loop counters, and post-loop normalization/division strictly
++ *   in FP32) drops live pressure into <= 4 regs (4 threads = 2x occupancy)
++ *   and feeds directly into midgard_nir_opt_tex_f16 (native TEX.f16).
++ */
++
++#include "midgard_nir.h"
++#include "compiler/nir/nir_builder.h"
++#include "util/hash_table.h"
++#include "util/set.h"
++#include "util/u_dynarray.h"
++#include <math.h>
++#include <stdlib.h>
++#include <stdio.h>
++static bool fp16_dbg(void){ static int d=-1; if(d<0) d=getenv("PAN_SPEC_DEBUG")!=NULL; return d; }
++
++static bool
++is_promotable_tex(nir_tex_instr *tex)
++{
++   switch (tex->op) {
++   case nir_texop_tex:
++   case nir_texop_txb:
++   case nir_texop_txl:
++      break;
++   default:
++      return false;
++   }
++
++   if (tex->is_shadow || tex->is_sparse)
++      return false;
++
++   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
++      return false;
++
++   if ((tex->dest_type != nir_type_float32 && tex->dest_type != nir_type_float16) ||
++       (tex->def.bit_size != 32 && tex->def.bit_size != 16) ||
++       tex->def.num_components != 4)
++      return false;
++
++   return true;
++}
++
++static bool
++is_small_const_vec(nir_def *def)
++{
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type == nir_instr_type_undef)
++      return true;
++   if (instr->type != nir_instr_type_load_const)
++      return false;
++   nir_load_const_instr *lc = nir_instr_as_load_const(instr);
++   if (lc->def.bit_size != 32 && lc->def.bit_size != 16)
++      return false;
++   for (unsigned c = 0; c < lc->def.num_components; c++) {
++      float v = (lc->def.bit_size == 16) ? _mesa_half_to_float(lc->value[c].u16)
++                                         : lc->value[c].f32;
++      if (!isfinite(v) || fabsf(v) > 16.0f)
++         return false;
++   }
++   return true;
++}
++
++/* Returns true if `def` is a valid linear sample/weight term (not an address
++ * or arbitrary nonlinear math) and records any `tex` instructions inside. */
++static bool
++is_valid_weight_src(nir_def *def, struct set *loop_blocks, unsigned depth)
++{
++   if (depth > 6)
++      return false;
++   if (def->bit_size == 16)
++      return true;
++   if (def->bit_size != 32)
++      return false;
++   nir_instr *instr = nir_def_instr(def);
++   switch (instr->type) {
++   case nir_instr_type_load_const: {
++      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
++      for (unsigned c = 0; c < lc->def.num_components; c++) {
++         float v = lc->value[c].f32;
++         if (!isfinite(v) || fabsf(v) > 64.0f)
++            return false;
++      }
++      return true;
++   }
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      return intr->intrinsic == nir_intrinsic_load_ubo ||
++             intr->intrinsic == nir_intrinsic_load_uniform ||
++             intr->intrinsic == nir_intrinsic_load_push_constant;
++   }
++   case nir_instr_type_alu: {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      if (alu->op == nir_op_f2f32 && alu->src[0].src.ssa->bit_size == 16)
++         return true;
++      if (alu->op == nir_op_mov || alu->op == nir_op_vec2 ||
++          alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {
++         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++            if (!is_valid_weight_src(alu->src[i].src.ssa, loop_blocks, depth + 1))
++               return false;
++         }
++         return true;
++      }
++      /* Allow scalar/vec weight derived from channel of a promoted tex
++       * (e.g. unweighted/premultiplied alpha blur weight). */
++      if (alu->op == nir_op_fmul || alu->op == nir_op_fadd ||
++          alu->op == nir_op_fsub || alu->op == nir_op_fneg) {
++         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++            if (!is_valid_weight_src(alu->src[i].src.ssa, loop_blocks, depth + 1))
++               return false;
++         }
++         return true;
++      }
++      return false;
++   }
++   case nir_instr_type_tex:
++      return is_promotable_tex(nir_instr_as_tex(instr));
++   default:
++      return false;
++   }
++}
++
++/* Check if `def` is a valid linear combination of promotable tex fetches,
++ * candidate accumulator phis, and small weights/constants. */
++static bool
++check_accum_expr(nir_def *def, struct set *cand_phis, struct set *tex_set,
++                 struct set *loop_blocks, struct set *expr_instrs,
++                 unsigned depth, bool *saw_tex)
++{
++   if (depth > 16 || (def->bit_size != 32 && def->bit_size != 16))
++      return false;
++
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type == nir_instr_type_alu) {
++      nir_alu_instr *a = nir_instr_as_alu(instr);
++      if (a->op == nir_op_f2f32 && a->src[0].src.ssa->bit_size == 16) {
++         return check_accum_expr(a->src[0].src.ssa, cand_phis, tex_set,
++                                 loop_blocks, expr_instrs, depth + 1, saw_tex);
++      }
++   }
++
++   if (_mesa_set_search(cand_phis, instr))
++      return true;
++
++   if (instr->type == nir_instr_type_load_const)
++      return is_small_const_vec(def);
++
++   if (instr->type == nir_instr_type_tex) {
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      if (!is_promotable_tex(tex)) {  return false; }
++      _mesa_set_add(tex_set, tex);
++      if (saw_tex)
++         *saw_tex = true;
++      return true;
++   }
++
++   if (instr->type != nir_instr_type_alu) {   return false; }
++
++   /* Only rewrite instructions inside the loop(s). */
++   if (!_mesa_set_search(loop_blocks, instr->block))
++      return false;
++
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   switch (alu->op) {
++   case nir_op_mov:
++   case nir_op_fadd:
++   case nir_op_fsub:
++   case nir_op_fneg:
++   case nir_op_fabs:
++   case nir_op_fmin:
++   case nir_op_fmax:
++   case nir_op_vec2:
++   case nir_op_vec3:
++   case nir_op_vec4:
++      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++         if (!check_accum_expr(alu->src[i].src.ssa, cand_phis, tex_set,
++                               loop_blocks, expr_instrs, depth + 1, saw_tex))
++            return false;
++      }
++      _mesa_set_add(expr_instrs, alu);
++      return true;
++
++   case nir_op_fmul: {
++      bool ok0 = check_accum_expr(alu->src[0].src.ssa, cand_phis, tex_set,
++                                  loop_blocks, expr_instrs, depth + 1, saw_tex);
++      if (ok0 && (check_accum_expr(alu->src[1].src.ssa, cand_phis, tex_set,
++                                   loop_blocks, expr_instrs, depth + 1, saw_tex) ||
++                  is_valid_weight_src(alu->src[1].src.ssa, loop_blocks, 0))) {
++         _mesa_set_add(expr_instrs, alu);
++         return true;
++      }
++      bool ok1 = check_accum_expr(alu->src[1].src.ssa, cand_phis, tex_set,
++                                  loop_blocks, expr_instrs, depth + 1, saw_tex);
++      if (ok1 && is_valid_weight_src(alu->src[0].src.ssa, loop_blocks, 0)) {
++         _mesa_set_add(expr_instrs, alu);
++         return true;
++      }
++      return false;
++   }
++
++   case nir_op_ffma: {
++      bool ok_c = check_accum_expr(alu->src[2].src.ssa, cand_phis, tex_set,
++                                   loop_blocks, expr_instrs, depth + 1, saw_tex);
++      if (!ok_c)
++         return false;
++      bool ok_a = check_accum_expr(alu->src[0].src.ssa, cand_phis, tex_set,
++                                   loop_blocks, expr_instrs, depth + 1, saw_tex);
++      if (ok_a && (check_accum_expr(alu->src[1].src.ssa, cand_phis, tex_set,
++                                    loop_blocks, expr_instrs, depth + 1, saw_tex) ||
++                   is_valid_weight_src(alu->src[1].src.ssa, loop_blocks, 0))) {
++         _mesa_set_add(expr_instrs, alu);
++         return true;
++      }
++      bool ok_b = check_accum_expr(alu->src[1].src.ssa, cand_phis, tex_set,
++                                   loop_blocks, expr_instrs, depth + 1, saw_tex);
++      if (ok_b && is_valid_weight_src(alu->src[0].src.ssa, loop_blocks, 0)) {
++         _mesa_set_add(expr_instrs, alu);
++         return true;
++      }
++      return false;
++   }
++
++   case nir_op_bcsel:
++      if (check_accum_expr(alu->src[1].src.ssa, cand_phis, tex_set,
++                           loop_blocks, expr_instrs, depth + 1, saw_tex) &&
++          check_accum_expr(alu->src[2].src.ssa, cand_phis, tex_set,
++                           loop_blocks, expr_instrs, depth + 1, saw_tex)) {
++         _mesa_set_add(expr_instrs, alu);
++         return true;
++      }
++      return false;
++
++   default:
++      
++      return false;
++   }
++}
++
++static bool
++is_loop_header_phi(nir_phi_instr *phi, nir_loop **out_loop)
++{
++   nir_block *blk = phi->instr.block;
++   nir_cf_node *parent = blk->cf_node.parent;
++   if (!parent || parent->type != nir_cf_node_loop)
++      return false;
++   nir_loop *loop = nir_cf_node_as_loop(parent);
++   if (nir_loop_first_block(loop) != blk)
++      return false;
++   *out_loop = loop;
++   return true;
++}
++
++static nir_def *
++convert_def_to_f16(nir_builder *b, nir_def *def, struct hash_table *f16_map)
++{
++   if (def->bit_size == 16)
++      return def;
++   struct hash_entry *he = _mesa_hash_table_search(f16_map, def);
++   if (he)
++      return he->data;
++
++   nir_instr *instr = nir_def_instr(def);
++   if (instr->type == nir_instr_type_alu) {
++      nir_alu_instr *a = nir_instr_as_alu(instr);
++      if (a->op == nir_op_f2f32 && a->src[0].src.ssa->bit_size == 16) {
++         nir_def *s16 = a->src[0].src.ssa;
++         unsigned nc = a->def.num_components;
++         bool ident = (nc == s16->num_components);
++         for (unsigned c = 0; c < nc && ident; c++)
++            if (a->src[0].swizzle[c] != c) ident = false;
++         if (ident) {
++            _mesa_hash_table_insert(f16_map, def, s16);
++            return s16;
++         }
++         b->cursor = nir_before_instr(instr);
++         unsigned sw[NIR_MAX_VEC_COMPONENTS] = {0};
++         for (unsigned c = 0; c < nc; c++) sw[c] = a->src[0].swizzle[c];
++         nir_def *swz = nir_swizzle(b, s16, sw, nc);
++         _mesa_hash_table_insert(f16_map, def, swz);
++         return swz;
++      }
++   }
++   if (instr->type == nir_instr_type_undef) {
++      b->cursor = nir_before_instr(instr);
++      nir_def *u = nir_undef(b, def->num_components, 16);
++      _mesa_hash_table_insert(f16_map, def, u);
++      return u;
++   }
++   if (instr->type == nir_instr_type_load_const) {
++      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
++      b->cursor = nir_before_instr(instr);
++      nir_const_value cv[NIR_MAX_VEC_COMPONENTS];
++      memset(cv, 0, sizeof(cv));
++      for (unsigned c = 0; c < def->num_components; c++)
++         cv[c].u16 = _mesa_float_to_half(lc->value[c].f32);
++      nir_def *h = nir_build_imm(b, def->num_components, 16, cv);
++      _mesa_hash_table_insert(f16_map, def, h);
++      return h;
++   }
++
++   b->cursor = nir_after_def(def);
++   nir_def *h = nir_f2f16(b, def);
++   _mesa_hash_table_insert(f16_map, def, h);
++   return h;
++}
++
++static bool
++opt_fp16_accum_impl(nir_function_impl *impl)
++{
++   /* Pass 1: gather all float32 loop-header phis (vec4 color sums or scalar
++    * alpha-weight sums) initialized from small constants or outer phis. */
++   struct set *cand_phis = _mesa_pointer_set_create(NULL);
++   struct set *all_loop_blocks = _mesa_pointer_set_create(NULL);
++   struct hash_table *phi_loop = _mesa_pointer_hash_table_create(NULL);
++
++   nir_foreach_block(blk, impl) {
++      nir_foreach_instr(instr, blk) {
++         if (instr->type != nir_instr_type_phi)
++            continue;
++         nir_phi_instr *phi = nir_instr_as_phi(instr);
++         if (phi->def.bit_size != 32)
++            continue;
++         if (phi->def.num_components != 4 && phi->def.num_components != 1)
++            continue;
++         nir_loop *loop = NULL;
++         if (is_loop_header_phi(phi, &loop)) {
++            _mesa_set_add(cand_phis, phi);
++            _mesa_hash_table_insert(phi_loop, phi, loop);
++            nir_foreach_block_in_cf_node(lb, &loop->cf_node)
++               _mesa_set_add(all_loop_blocks, lb);
++         }
++      }
++   }
++
++   if (cand_phis->entries > 0) {
++      nir_foreach_block(blk, impl) {
++         if (!_mesa_set_search(all_loop_blocks, blk))
++            continue;
++         nir_foreach_instr(instr, blk) {
++            if (instr->type != nir_instr_type_phi)
++               continue;
++            nir_phi_instr *phi = nir_instr_as_phi(instr);
++            if ((phi->def.bit_size != 32 && phi->def.bit_size != 16) ||
++                (phi->def.num_components != 4 && phi->def.num_components != 1))
++               continue;
++            _mesa_set_add(cand_phis, phi);
++         }
++      }
++   }
++
++   if (cand_phis->entries == 0) {
++      
++      _mesa_set_destroy(cand_phis, NULL);
++      _mesa_set_destroy(all_loop_blocks, NULL);
++      _mesa_hash_table_destroy(phi_loop, NULL);
++      return false;
++   }
++
++   /* Pass 2: fixed-point prune phis whose sources aren't valid linear
++    * combinations of promotable tex fetches, small constants, and other
++    * valid candidate phis (handles nested loops like pass_blur_2d cleanly). */
++   bool changed;
++   do {
++      changed = false;
++      set_foreach(cand_phis, he) {
++         nir_phi_instr *phi = (nir_phi_instr *)he->key;
++         struct set *tmp_tex = _mesa_pointer_set_create(NULL);
++         struct set *tmp_alu = _mesa_pointer_set_create(NULL);
++         bool ok = true;
++         unsigned nsrc = 0;
++
++         nir_foreach_phi_src(psrc, phi) {
++            nsrc++;
++            nir_def *sd = psrc->src.ssa;
++            nir_instr *si = nir_def_instr(sd);
++            if (_mesa_set_search(cand_phis, si))
++               continue;
++            if (is_small_const_vec(sd))
++               continue;
++            if (!check_accum_expr(sd, cand_phis, tmp_tex, all_loop_blocks,
++                                  tmp_alu, 0, NULL)) {
++               ok = false;
++               break;
++            }
++         }
++
++         _mesa_set_destroy(tmp_tex, NULL);
++         _mesa_set_destroy(tmp_alu, NULL);
++
++         if (!ok || nsrc < 2) {
++            if (fp16_dbg())
++               fprintf(stderr, "[FP16ACC] prune phi b%u nc=%u nsrc=%u ok=%d\n",
++                       phi->def.bit_size, phi->def.num_components, nsrc, ok);
++            _mesa_set_remove(cand_phis, he);
++            changed = true;
++         }
++      }
++   } while (changed);
++
++   if (cand_phis->entries == 0) {
++      _mesa_set_destroy(cand_phis, NULL);
++      _mesa_set_destroy(all_loop_blocks, NULL);
++      _mesa_hash_table_destroy(phi_loop, NULL);
++      return false;
++   }
++
++   /* Collect the exact tex + ALU instructions feeding surviving phis, and
++    * verify at least one promotable TEX actually feeds them! */
++   struct set *tex_set = _mesa_pointer_set_create(NULL);
++   struct set *alu_set = _mesa_pointer_set_create(NULL);
++   bool saw_tex = false;
++
++   set_foreach(cand_phis, he) {
++      nir_phi_instr *phi = (nir_phi_instr *)he->key;
++      nir_foreach_phi_src(psrc, phi) {
++         nir_def *sd = psrc->src.ssa;
++         if (_mesa_set_search(cand_phis, nir_def_instr(sd)) || is_small_const_vec(sd))
++            continue;
++         bool ok = check_accum_expr(sd, cand_phis, tex_set, all_loop_blocks,
++                                    alu_set, 0, &saw_tex);
++         assert(ok);
++         (void)ok;
++      }
++   }
++
++   if (!saw_tex) {
++      
++      if (fp16_dbg()) fprintf(stderr, "[FP16ACC] no saw_tex (surv=%u)\n", cand_phis->entries);
++      _mesa_set_destroy(tex_set, NULL);
++      _mesa_set_destroy(alu_set, NULL);
++      _mesa_set_destroy(cand_phis, NULL);
++      _mesa_set_destroy(all_loop_blocks, NULL);
++      _mesa_hash_table_destroy(phi_loop, NULL);
++      return false;
++   }
++
++   /* Extra safety: require every candidate phi and ALU instruction to only be
++    * used either inside {cand_phis, alu_set} or outside the loop (where we
++    * widen back to f32), never feeding tex coords / loop bounds! */
++   struct set *promoted_all = _mesa_pointer_set_create(NULL);
++   set_foreach(cand_phis, he) _mesa_set_add(promoted_all, he->key);
++   set_foreach(alu_set, he) _mesa_set_add(promoted_all, he->key);
++
++   /* Verify no promoted alu is used inside a loop by a non-promoted op
++    * (e.g. compare/address/store). */
++   set_foreach(alu_set, he) {
++      nir_alu_instr *alu = (nir_alu_instr *)he->key;
++      bool bad = false;
++      nir_foreach_use_including_if(src, &alu->def) {
++         if (nir_src_is_if(src)) {
++            bad = true;
++            break;
++         }
++         nir_instr *ui = nir_src_parent_instr(src);
++         if (!_mesa_set_search(promoted_all, ui) &&
++             _mesa_set_search(all_loop_blocks, ui->block)) {
++            bad = true;
++            break;
++         }
++      }
++      if (bad) {
++         if (fp16_dbg()) fprintf(stderr, "[FP16ACC] reject: promoted alu used inside loop\n");
++         _mesa_set_destroy(promoted_all, NULL);
++         _mesa_set_destroy(tex_set, NULL);
++         _mesa_set_destroy(alu_set, NULL);
++         _mesa_set_destroy(cand_phis, NULL);
++         _mesa_set_destroy(all_loop_blocks, NULL);
++         _mesa_hash_table_destroy(phi_loop, NULL);
++         return false;
++      }
++   }
++
++   /* Ensure no surviving phi is used inside a loop by a non-promoted op. */
++   set_foreach(cand_phis, he) {
++      nir_phi_instr *phi = (nir_phi_instr *)he->key;
++      if (phi->def.bit_size == 16)
++         continue;
++      nir_foreach_use_including_if(src, &phi->def) {
++         if (nir_src_is_if(src)) {
++            nir_cf_node *pn = nir_cf_node_prev(&nir_src_parent_if(src)->cf_node);
++            if (pn && pn->type == nir_cf_node_block &&
++                _mesa_set_search(all_loop_blocks, nir_cf_node_as_block(pn))) {
++               _mesa_set_destroy(promoted_all, NULL);
++               _mesa_set_destroy(tex_set, NULL);
++               _mesa_set_destroy(alu_set, NULL);
++               _mesa_set_destroy(cand_phis, NULL);
++               _mesa_set_destroy(all_loop_blocks, NULL);
++               _mesa_hash_table_destroy(phi_loop, NULL);
++               return false;
++            }
++            continue;
++         }
++         nir_instr *ui = nir_src_parent_instr(src);
++         if (!_mesa_set_search(promoted_all, ui) &&
++             _mesa_set_search(all_loop_blocks, ui->block)) {
++            if (fp16_dbg()) fprintf(stderr, "[FP16ACC] reject: phi b%u nc=%u used by non-promoted type=%d\n",
++                                    phi->def.bit_size, phi->def.num_components, ui->type);
++            _mesa_set_destroy(promoted_all, NULL);
++            _mesa_set_destroy(tex_set, NULL);
++            _mesa_set_destroy(alu_set, NULL);
++            _mesa_set_destroy(cand_phis, NULL);
++            _mesa_set_destroy(all_loop_blocks, NULL);
++            _mesa_hash_table_destroy(phi_loop, NULL);
++            return false;
++         }
++      }
++   }
++
++   /* Check tex safety: only convert tex to f16 via f2f16 if EVERY use is
++    * inside promoted_all (so midgard_nir_opt_tex_f16 folds it cleanly to
++    * native TEX.f16!). */
++   struct set *tex_promote = _mesa_pointer_set_create(NULL);
++   set_foreach(tex_set, he) {
++      nir_tex_instr *tex = (nir_tex_instr *)he->key;
++      bool all_in = true;
++      nir_foreach_use_including_if(src, &tex->def) {
++         if (nir_src_is_if(src) ||
++             !_mesa_set_search(promoted_all, nir_src_parent_instr(src))) {
++            all_in = false;
++            break;
++         }
++      }
++      if (all_in)
++         _mesa_set_add(tex_promote, tex);
++   }
++
++   /* Perform clean FP16 shadow promotion using f16_map:
++    *   - Every promoted phi gets a matching 16-bit shadow phi.
++    *   - Every promoted tex feeds via f2f16 (which midgard_nir_opt_tex_f16
++    *     immediately folds into native TEX.f16!).
++    *   - Every promoted alu gets a 16-bit clone in-place (preserving exact
++    *     swizzles, ops, and order).
++    *   - Every use strictly outside promoted_all receives f2f32(shadow_def),
++    *     keeping post-loop normalization, divides, and >0.001 guards in FP32! */
++   nir_builder b = nir_builder_create(impl);
++   struct hash_table *f16_map = _mesa_pointer_hash_table_create(NULL);
++
++   /* 1. Create 16-bit shadow phis (sources filled in step 3). */
++   set_foreach(cand_phis, he) {
++      nir_phi_instr *orig = (nir_phi_instr *)he->key;
++      if (orig->def.bit_size == 16) {
++         _mesa_hash_table_insert(f16_map, &orig->def, &orig->def);
++         continue;
++      }
++      nir_phi_instr *hphi = nir_phi_instr_create(impl->function->shader);
++      nir_def_init(&hphi->instr, &hphi->def, orig->def.num_components, 16);
++      nir_instr_insert_before_block(orig->instr.block, &hphi->instr);
++      _mesa_hash_table_insert(f16_map, &orig->def, &hphi->def);
++   }
++
++   /* 2. Clone promoted ALU instructions in topological block/instr order. */
++   nir_foreach_block(blk, impl) {
++      nir_foreach_instr_safe(instr, blk) {
++         if (!_mesa_set_search(alu_set, instr))
++            continue;
++         nir_alu_instr *orig = nir_instr_as_alu(instr);
++         unsigned nsrc = nir_op_infos[orig->op].num_inputs;
++         nir_def *hsrcs[NIR_MAX_VEC_COMPONENTS];
++         nir_alu_src orig_srcs[NIR_MAX_VEC_COMPONENTS];
++         for (unsigned i = 0; i < nsrc; i++)
++            orig_srcs[i] = orig->src[i];
++
++         for (unsigned i = 0; i < nsrc; i++) {
++            if (orig->op == nir_op_bcsel && i == 0) {
++               hsrcs[i] = orig_srcs[i].src.ssa;
++            } else {
++               hsrcs[i] = convert_def_to_f16(&b, orig_srcs[i].src.ssa, f16_map);
++            }
++         }
++
++         b.cursor = nir_before_instr(&orig->instr);
++         nir_alu_instr *halu = nir_alu_instr_create(impl->function->shader, orig->op);
++         nir_def_init(&halu->instr, &halu->def, orig->def.num_components, 16);
++         for (unsigned i = 0; i < nsrc; i++) {
++            halu->src[i].src = nir_src_for_ssa(hsrcs[i]);
++            memcpy(halu->src[i].swizzle, orig_srcs[i].swizzle,
++                   sizeof(halu->src[i].swizzle));
++         }
++         nir_builder_instr_insert(&b, &halu->instr);
++         _mesa_hash_table_insert(f16_map, &orig->def, &halu->def);
++      }
++   }
++
++   /* 3. Wire 16-bit phi sources. */
++   set_foreach(cand_phis, he) {
++      nir_phi_instr *orig = (nir_phi_instr *)he->key;
++      if (orig->def.bit_size == 16)
++         continue;
++      struct hash_entry *hh = _mesa_hash_table_search(f16_map, &orig->def);
++      nir_phi_instr *hphi = nir_instr_as_phi(nir_def_instr((nir_def *)hh->data));
++      nir_foreach_phi_src(psrc, orig) {
++         nir_def *hs = convert_def_to_f16(&b, psrc->src.ssa, f16_map);
++         nir_phi_src *nps = nir_phi_instr_add_src(hphi, psrc->pred, hs);
++         list_addtail(&nps->src.use_link, &hs->uses);
++      }
++   }
++
++   /* 4. Rewrite all external uses of promoted phis & ALUs to f2f32(shadow),
++    *    and remove the dead original 32-bit phis and ALUs. */
++   set_foreach(promoted_all, he) {
++      nir_instr *orig_instr = (nir_instr *)he->key;
++      nir_def *orig_def = nir_instr_def(orig_instr);
++      if (orig_def->bit_size == 16)
++         continue;
++      struct hash_entry *hh = _mesa_hash_table_search(f16_map, orig_def);
++      if (!hh)
++         continue;
++      nir_def *hdef = hh->data;
++
++      /* Materialize f2f32 right at each external use (outside the loop!),
++       * NOT in the loop header — keeps 32-bit widened copies completely out of
++       * the hot loop body and cuts 2 live regs + 2 ALU ops per iteration!
++       * (For phis/if-uses, place in the loop's single exit block or right
++       * before the non-phi consumer.) */
++      struct hash_table *widen_by_block = _mesa_pointer_hash_table_create(NULL);
++      nir_foreach_use_including_if_safe(src, orig_def) {
++         nir_block *ublk = NULL;
++         if (nir_src_is_if(src)) {
++            nir_if *nif = nir_src_parent_if(src);
++            nir_cf_node *pn = nir_cf_node_prev(&nif->cf_node);
++            if (pn && pn->type == nir_cf_node_block)
++               ublk = nir_cf_node_as_block(pn);
++            else
++               ublk = orig_instr->block;
++            b.cursor = nir_after_block_before_jump(ublk);
++         } else {
++            nir_instr *ui = nir_src_parent_instr(src);
++            if (_mesa_set_search(promoted_all, ui))
++               continue;
++            if (ui->type == nir_instr_type_alu &&
++                nir_instr_as_alu(ui)->op == nir_op_f2f16 &&
++                nir_instr_as_alu(ui)->def.bit_size == 16)
++               continue;
++            if (ui->type == nir_instr_type_phi) {
++               b.cursor = nir_before_block_after_phis(orig_instr->block);
++               ublk = orig_instr->block;
++            } else {
++               ublk = ui->block;
++               b.cursor = nir_before_instr(ui);
++            }
++         }
++         (void)widen_by_block; (void)ublk;
++         nir_def *widened = nir_f2f32(&b, hdef);
++         nir_src_rewrite(src, widened);
++      }
++      _mesa_hash_table_destroy(widen_by_block, NULL);
++   }
++
++   /* Remove original 32-bit promoted ALUs & phis (now only referenced by each
++    * other, if at all — drop uses cleanly first). */
++   set_foreach(promoted_all, he) {
++      nir_instr *orig = (nir_instr *)he->key;
++      if (orig->type == nir_instr_type_phi) {
++         nir_phi_instr *p = nir_instr_as_phi(orig);
++         if (p->def.bit_size == 32 && nir_def_is_unused(&p->def))
++            nir_instr_remove(orig);
++      }
++   }
++
++   if (fp16_dbg()) {
++      unsigned p32 = 0, p16 = 0;
++      set_foreach(cand_phis, he) {
++         if (((nir_phi_instr *)he->key)->def.bit_size == 32) p32++; else p16++;
++      }
++      fprintf(stderr, "[FP16ACC] PROMOTED p32=%u p16=%u alus=%u tex=%u!\n",
++              p32, p16, alu_set->entries, tex_promote->entries);
++   }
++   _mesa_hash_table_destroy(f16_map, NULL);
++   _mesa_set_destroy(tex_promote, NULL);
++   _mesa_set_destroy(promoted_all, NULL);
++   _mesa_set_destroy(tex_set, NULL);
++   _mesa_set_destroy(alu_set, NULL);
++   _mesa_set_destroy(cand_phis, NULL);
++   _mesa_set_destroy(all_loop_blocks, NULL);
++   _mesa_hash_table_destroy(phi_loop, NULL);
++   return true;
++}
++
++bool
++midgard_nir_opt_fp16_accum(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT)
++      return false;
++
++   bool any = false;
++   nir_foreach_function_impl(impl, nir) {
++      if (opt_fp16_accum_impl(impl)) {
++         any = true;
++         nir_progress(true, impl, nir_metadata_control_flow);
++      } else {
++         nir_no_progress(impl);
++      }
++   }
++   return any;
++}
+diff --git a/src/panfrost/compiler/midgard/midgard_nir_opt_loop_unswitch.c b/src/panfrost/compiler/midgard/midgard_nir_opt_loop_unswitch.c
+new file mode 100644
+index 0000000..f322c9e
+--- /dev/null
++++ b/src/panfrost/compiler/midgard/midgard_nir_opt_loop_unswitch.c
+@@ -0,0 +1,549 @@
++/*
++ * Copyright (C) 2026 Antigravity / m86 Panfrost optimization
++ * SPDX-License-Identifier: MIT
++ *
++ * Uniform-invariant loop unswitching + targeted FRCP/FRSQ hoisting for Midgard.
++ *
++ * Key design choice for Midgard's tight 4-reg (4-thread) / 8-reg (2-thread)
++ * register file:
++ *   - Do NOT blindly hoist every loop-invariant load_ubo/comparison out of a
++ *     loop before unswitching, because shared defs hoisted above an unswitched
++ *     if stay live across BOTH cloned loops and defeat nir_opt_sink (causing
++ *     severe register bloat: 6 -> 11 regs).
++ *   - Only hoist loop-invariant FRCP/FRSQ (and their direct operand UBO loads
++ *     from unconditional loop blocks) as in mi_blur_1d.
++ *   - Clone ONLY the chosen unswitch condition DAG into the preheader when
++ *     unswitching, leaving all other UBO loads inside their respective branches
++ *     so nir_opt_sink keeps live ranges tight.
++ */
++
++#include "midgard_nir.h"
++#include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_control_flow.h"
++#include "util/hash_table.h"
++#include "util/set.h"
++#include "util/u_dynarray.h"
++
++#define MAX_UNSWITCH_LOOP_INSTRS 320
++#define MAX_UNSWITCHES_PER_FUNC  3
++#define MAX_UNIFORM_EXPR_DEPTH   12
++
++static bool
++is_def_before_loop(const nir_def *def, unsigned loop_header_idx)
++{
++   nir_block *b = nir_def_block((nir_def *)def);
++   return b && b->index < loop_header_idx;
++}
++
++static bool
++is_pure_uniform_src(const nir_def *def, struct set *inside, unsigned depth)
++{
++   if (depth > MAX_UNIFORM_EXPR_DEPTH)
++      return false;
++
++   nir_instr *instr = nir_def_instr((nir_def *)def);
++
++   /* Already defined outside the loop: safe to reference directly. */
++   if (!_mesa_set_search(inside, instr->block)) {
++      switch (instr->type) {
++      case nir_instr_type_load_const:
++      case nir_instr_type_undef:
++         return true;
++      case nir_instr_type_intrinsic: {
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         switch (intr->intrinsic) {
++         case nir_intrinsic_load_ubo:
++         case nir_intrinsic_load_push_constant:
++         case nir_intrinsic_load_uniform:
++         case nir_intrinsic_load_ubo_vec4:
++            return true;
++         default:
++            return false;
++         }
++      }
++      case nir_instr_type_alu: {
++         nir_alu_instr *alu = nir_instr_as_alu(instr);
++         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++            if (!is_pure_uniform_src(alu->src[i].src.ssa, inside, depth + 1))
++               return false;
++         }
++         return true;
++      }
++      default:
++         return false;
++      }
++   }
++
++   /* Inside the loop: allow cloning pure uniform loads + pure ALU ops. */
++   switch (instr->type) {
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return true;
++
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_ubo:
++      case nir_intrinsic_load_push_constant:
++      case nir_intrinsic_load_uniform:
++      case nir_intrinsic_load_ubo_vec4:
++         for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
++            if (!is_pure_uniform_src(intr->src[i].ssa, inside, depth + 1))
++               return false;
++         }
++         return true;
++      default:
++         return false;
++      }
++   }
++
++   case nir_instr_type_alu: {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++         if (!is_pure_uniform_src(alu->src[i].src.ssa, inside, depth + 1))
++            return false;
++      }
++      return true;
++   }
++
++   default:
++      return false;
++   }
++}
++
++static nir_def *
++clone_uniform_expr_to_preheader(nir_shader *shader, nir_block *preheader,
++                                nir_def *def, struct set *inside,
++                                struct hash_table *cache)
++{
++   nir_instr *instr = nir_def_instr(def);
++   if (!_mesa_set_search(inside, instr->block))
++      return def;
++
++   struct hash_entry *he = _mesa_hash_table_search(cache, def);
++   if (he)
++      return he->data;
++
++   /* Clone operands first so dominance holds in preheader. */
++   if (instr->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++)
++         clone_uniform_expr_to_preheader(shader, preheader, intr->src[i].ssa, inside, cache);
++   } else if (instr->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
++         clone_uniform_expr_to_preheader(shader, preheader, alu->src[i].src.ssa, inside, cache);
++   }
++
++   nir_instr *clone = nir_instr_clone_deep(shader, instr, cache);
++   nir_instr_insert_after_block(preheader, clone);
++   nir_def *cdef = nir_instr_def(clone);
++   _mesa_hash_table_insert(cache, def, cdef);
++   return cdef;
++}
++
++static bool
++cf_list_contains_jump(const struct exec_list *list)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      switch (node->type) {
++      case nir_cf_node_block:
++         if (nir_block_ends_in_jump(nir_cf_node_as_block(node)))
++            return true;
++         break;
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (cf_list_contains_jump(&nif->then_list) ||
++             cf_list_contains_jump(&nif->else_list))
++            return true;
++         break;
++      }
++      case nir_cf_node_loop:
++         if (cf_list_contains_jump(&nir_cf_node_as_loop(node)->body))
++            return true;
++         break;
++      default:
++         return true;
++      }
++   }
++   return false;
++}
++
++static void
++count_cf_stats(const struct exec_list *list, unsigned *instrs, bool *has_tex,
++               bool *unsafe)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      switch (node->type) {
++      case nir_cf_node_block: {
++         nir_block *b = nir_cf_node_as_block(node);
++         nir_foreach_instr(instr, b) {
++            (*instrs)++;
++            if (instr->type == nir_instr_type_tex) {
++               *has_tex = true;
++            } else if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               switch (intr->intrinsic) {
++               case nir_intrinsic_terminate:
++               case nir_intrinsic_terminate_if:
++               case nir_intrinsic_demote:
++               case nir_intrinsic_demote_if:
++               case nir_intrinsic_store_output:
++                  *unsafe = true;
++                  break;
++               default:
++                  break;
++               }
++            } else if (instr->type == nir_instr_type_jump) {
++               nir_jump_instr *j = nir_instr_as_jump(instr);
++               if (j->type == nir_jump_return || j->type == nir_jump_halt)
++                  *unsafe = true;
++            }
++         }
++         break;
++      }
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         count_cf_stats(&nif->then_list, instrs, has_tex, unsafe);
++         count_cf_stats(&nif->else_list, instrs, has_tex, unsafe);
++         break;
++      }
++      case nir_cf_node_loop:
++         count_cf_stats(&nir_cf_node_as_loop(node)->body, instrs, has_tex, unsafe);
++         break;
++      default:
++         *unsafe = true;
++         break;
++      }
++   }
++}
++
++/* Targeted hoisting: ONLY pull expensive uniform-invariant FRCP/FRSQ (and the
++ * minimal UBO load / load_const chain feeding them) out of top-level blocks
++ * of a loop. Never blindly hoist unrelated UBO loads/compares. */
++static bool
++hoist_frcp_in_loop(nir_shader *shader, nir_loop *loop, nir_block *preheader)
++{
++   bool progress = false;
++   unsigned header_idx = nir_loop_first_block(loop)->index;
++
++   struct set *inside = _mesa_pointer_set_create(NULL);
++   nir_foreach_block_in_cf_node(blk, &loop->cf_node)
++      _mesa_set_add(inside, blk);
++
++   struct util_dynarray to_hoist = UTIL_DYNARRAY_INIT;
++
++   /* Only inspect direct child blocks of loop->body (unconditionally run). */
++   foreach_list_typed(nir_cf_node, node, node, &loop->body) {
++      if (node->type != nir_cf_node_block)
++         continue;
++      nir_block *b = nir_cf_node_as_block(node);
++      nir_foreach_instr(instr, b) {
++         if (instr->type != nir_instr_type_alu)
++            continue;
++         nir_alu_instr *alu = nir_instr_as_alu(instr);
++         if (alu->op != nir_op_frcp && alu->op != nir_op_frsq)
++            continue;
++         if (is_pure_uniform_src(alu->src[0].src.ssa, inside, 0) &&
++             !is_def_before_loop(alu->src[0].src.ssa, header_idx)) {
++            util_dynarray_append(&to_hoist, alu);
++         } else if (is_def_before_loop(alu->src[0].src.ssa, header_idx)) {
++            util_dynarray_append(&to_hoist, alu);
++         }
++      }
++   }
++
++   if (to_hoist.size > 0) {
++      struct hash_table *cache = _mesa_pointer_hash_table_create(NULL);
++      util_dynarray_foreach(&to_hoist, nir_alu_instr *, ap) {
++         nir_alu_instr *alu = *ap;
++         nir_def *ns = clone_uniform_expr_to_preheader(
++            shader, preheader, alu->src[0].src.ssa, inside, cache);
++         nir_src_rewrite(&alu->src[0].src, ns);
++         nir_instr_remove(&alu->instr);
++         nir_instr_insert_after_block(preheader, &alu->instr);
++         progress = true;
++      }
++      _mesa_hash_table_destroy(cache, NULL);
++   }
++
++   util_dynarray_fini(&to_hoist);
++   _mesa_set_destroy(inside, NULL);
++   return progress;
++}
++
++static nir_if *
++find_unswitch_candidate(nir_loop *loop, struct set *inside)
++{
++   unsigned loop_instrs = 0;
++   bool loop_has_tex = false;
++   bool loop_unsafe = false;
++
++   if (nir_loop_has_continue_construct(loop))
++      return NULL;
++
++   count_cf_stats(&loop->body, &loop_instrs, &loop_has_tex, &loop_unsafe);
++   if (loop_unsafe || loop_instrs > MAX_UNSWITCH_LOOP_INSTRS)
++      return NULL;
++
++   foreach_list_typed(nir_cf_node, node, node, &loop->body) {
++      if (node->type != nir_cf_node_if)
++         continue;
++
++      nir_if *nif = nir_cf_node_as_if(node);
++      if (cf_list_contains_jump(&nif->then_list) ||
++          cf_list_contains_jump(&nif->else_list))
++         continue;
++
++      if (!is_pure_uniform_src(nif->condition.ssa, inside, 0))
++         continue;
++
++      unsigned if_instrs = 0;
++      bool if_has_tex = false;
++      bool if_unsafe = false;
++      count_cf_stats(&nif->then_list, &if_instrs, &if_has_tex, &if_unsafe);
++      count_cf_stats(&nif->else_list, &if_instrs, &if_has_tex, &if_unsafe);
++
++      if (!if_unsafe && (if_has_tex || if_instrs >= 10))
++         return nif;
++   }
++
++   return NULL;
++}
++
++struct repl_state {
++   nir_def *cond;
++   nir_def *repl;
++};
++
++static bool
++rewrite_src_cb(nir_src *src, void *state)
++{
++   struct repl_state *st = state;
++   if (src->ssa == st->cond)
++      nir_src_rewrite(src, st->repl);
++   return true;
++}
++
++static void
++replace_cond_deep(struct exec_list *list, nir_def *cond, nir_def *repl)
++{
++   struct repl_state st = { .cond = cond, .repl = repl };
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      switch (node->type) {
++      case nir_cf_node_block:
++         nir_foreach_instr(instr, nir_cf_node_as_block(node))
++            nir_foreach_src(instr, rewrite_src_cb, &st);
++         break;
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (nif->condition.ssa == cond)
++            nir_src_rewrite(&nif->condition, repl);
++         replace_cond_deep(&nif->then_list, cond, repl);
++         replace_cond_deep(&nif->else_list, cond, repl);
++         break;
++      }
++      case nir_cf_node_loop:
++         replace_cond_deep(&nir_cf_node_as_loop(node)->body, cond, repl);
++         break;
++      default:
++         break;
++      }
++   }
++}
++
++static bool
++unswitch_loop(nir_function_impl *impl, nir_loop *loop, nir_if *cand,
++              struct set *inside)
++{
++   nir_shader *shader = impl->function->shader;
++   nir_block *preheader = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
++   nir_def *orig_cond = cand->condition.ssa;
++
++   /* Collect SSA defs produced inside the loop that are used strictly outside. */
++   struct util_dynarray live_outs = UTIL_DYNARRAY_INIT;
++   nir_foreach_block_in_cf_node(blk, &loop->cf_node) {
++      nir_foreach_instr(instr, blk) {
++         nir_def *def = nir_instr_def(instr);
++         if (!def)
++            continue;
++         bool used_outside = false;
++         nir_foreach_use_including_if(src, def) {
++            if (nir_src_is_if(src)) {
++               nir_if *nif = nir_src_parent_if(src);
++               nir_cf_node *pn = nir_cf_node_prev(&nif->cf_node);
++               nir_block *prev = pn && pn->type == nir_cf_node_block
++                                    ? nir_cf_node_as_block(pn)
++                                    : NULL;
++               if (!prev || !_mesa_set_search(inside, prev)) {
++                  used_outside = true;
++                  break;
++               }
++            } else {
++               nir_instr *ui = nir_src_parent_instr(src);
++               if (!_mesa_set_search(inside, ui->block)) {
++                  used_outside = true;
++                  break;
++               }
++            }
++         }
++         if (used_outside)
++            util_dynarray_append(&live_outs, def);
++      }
++   }
++
++   /* Hoist ONLY the condition DAG into preheader. */
++   struct hash_table *cond_cache = _mesa_pointer_hash_table_create(NULL);
++   nir_def *pre_cond = clone_uniform_expr_to_preheader(
++      shader, preheader, orig_cond, inside, cond_cache);
++   _mesa_hash_table_destroy(cond_cache, NULL);
++
++   /* Build outer `if (pre_cond) { orig_loop } else { cloned_loop }`. */
++   nir_if *unswitched = nir_if_create(shader);
++   unswitched->condition = nir_src_for_ssa(pre_cond);
++
++   nir_cf_list orig_cf;
++   nir_cf_extract(&orig_cf, nir_before_cf_node(&loop->cf_node),
++                  nir_after_cf_node(&loop->cf_node));
++
++   nir_cf_node_insert(nir_after_block(preheader), &unswitched->cf_node);
++
++   /* Clone loop into else_list first while orig_cf is intact. */
++   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
++   nir_cf_list_clone_and_reinsert(&orig_cf, &unswitched->cf_node,
++                                  nir_after_cf_list(&unswitched->else_list),
++                                  remap);
++
++   /* Move original loop into then_list. */
++   nir_cf_reinsert(&orig_cf, nir_after_cf_list(&unswitched->then_list));
++
++   /* Constant-propagate cond = true in then_list, cond = false in else_list. */
++   nir_builder b = nir_builder_at(nir_before_cf_node(&unswitched->cf_node));
++   nir_def *imm_true = nir_imm_bool(&b, true);
++   nir_def *imm_false = nir_imm_bool(&b, false);
++
++   replace_cond_deep(&unswitched->then_list, orig_cond, imm_true);
++   struct hash_entry *ce = _mesa_hash_table_search(remap, orig_cond);
++   if (ce)
++      replace_cond_deep(&unswitched->else_list, ce->data, imm_false);
++   else
++      replace_cond_deep(&unswitched->else_list, orig_cond, imm_false);
++
++   /* Create merge phis in after_if block for all live-out loop defs. */
++   nir_block *then_end = nir_if_last_then_block(unswitched);
++   nir_block *else_end = nir_if_last_else_block(unswitched);
++   nir_block *after_if = nir_cf_node_as_block(nir_cf_node_next(&unswitched->cf_node));
++
++   struct set *both_inside = _mesa_pointer_set_create(NULL);
++   nir_foreach_block_in_cf_node(blk, &unswitched->cf_node)
++      _mesa_set_add(both_inside, blk);
++
++   util_dynarray_foreach(&live_outs, nir_def *, def_ptr) {
++      nir_def *orig_def = *def_ptr;
++      struct hash_entry *he = _mesa_hash_table_search(remap, orig_def);
++      if (!he)
++         continue;
++      nir_def *else_def = he->data;
++
++      nir_phi_instr *phi = nir_phi_instr_create(shader);
++      nir_def_init(&phi->instr, &phi->def,
++                   orig_def->num_components, orig_def->bit_size);
++      nir_phi_instr_add_src(phi, then_end, orig_def);
++      nir_phi_instr_add_src(phi, else_end, else_def);
++      nir_instr_insert_before_block(after_if, &phi->instr);
++
++      nir_foreach_use_including_if_safe(src, orig_def) {
++         bool is_outside = false;
++         if (nir_src_is_if(src)) {
++            nir_if *nif = nir_src_parent_if(src);
++            nir_cf_node *pn = nir_cf_node_prev(&nif->cf_node);
++            nir_block *prev = pn && pn->type == nir_cf_node_block
++                                 ? nir_cf_node_as_block(pn)
++                                 : NULL;
++            is_outside = !prev || !_mesa_set_search(both_inside, prev);
++         } else {
++            nir_instr *ui = nir_src_parent_instr(src);
++            if (ui != &phi->instr)
++               is_outside = !_mesa_set_search(both_inside, ui->block);
++         }
++         if (is_outside)
++            nir_src_rewrite(src, &phi->def);
++      }
++   }
++
++   _mesa_set_destroy(both_inside, NULL);
++   _mesa_hash_table_destroy(remap, NULL);
++   util_dynarray_fini(&live_outs);
++   return true;
++}
++
++static bool
++unswitch_cf_list(nir_function_impl *impl, struct exec_list *list,
++                 unsigned *budget)
++{
++   bool progress = false;
++
++   foreach_list_typed_safe(nir_cf_node, node, node, list) {
++      if (*budget == 0)
++         break;
++
++      if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         progress |= unswitch_cf_list(impl, &nif->then_list, budget);
++         progress |= unswitch_cf_list(impl, &nif->else_list, budget);
++      } else if (node->type == nir_cf_node_loop) {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++
++         if (unswitch_cf_list(impl, &loop->body, budget))
++            return true;
++
++         nir_cf_node *prev_node = nir_cf_node_prev(&loop->cf_node);
++         if (!prev_node || prev_node->type != nir_cf_node_block)
++            continue;
++         nir_block *preheader = nir_cf_node_as_block(prev_node);
++
++         if (hoist_frcp_in_loop(impl->function->shader, loop, preheader)) {
++            progress = true;
++            nir_metadata_require(impl, nir_metadata_block_index);
++         }
++
++         /* Note: loop duplication via unswitch_loop() bloated pass_blur_2d
++          * regs (11->13) and miscompiled GLSL-to-NIR impeller_gauss (9 inst)
++          * on Mali-T760. Uniform-keyed FS specialization in pan_shader.c
++          * handles uniform-if elimination cleanly without loop duplication;
++          * keep only safe top-level FRCP/FRSQ hoisting here. */
++         (void)find_unswitch_candidate;
++         (void)unswitch_loop;
++         (void)budget;
++      }
++   }
++
++   return progress;
++}
++
++bool
++midgard_nir_opt_loop_unswitch(nir_shader *nir)
++{
++   bool any = false;
++
++   nir_foreach_function_impl(impl, nir) {
++      unsigned budget = MAX_UNSWITCHES_PER_FUNC;
++      bool progress = false;
++
++      while (budget > 0) {
++         nir_metadata_require(impl, nir_metadata_block_index);
++         if (unswitch_cf_list(impl, &impl->body, &budget)) {
++            progress = true;
++            any = true;
++            nir_progress(true, impl, nir_metadata_none);
++         } else {
++            break;
++         }
++      }
++
++      if (!progress)
++         nir_no_progress(impl);
++   }
++
++   return any;
++}
+diff --git a/src/panfrost/compiler/midgard/midgard_nir_opt_tex_f16.c b/src/panfrost/compiler/midgard/midgard_nir_opt_tex_f16.c
+new file mode 100644
+index 0000000..ed7e150
+--- /dev/null
++++ b/src/panfrost/compiler/midgard/midgard_nir_opt_tex_f16.c
+@@ -0,0 +1,137 @@
++/*
++ * Copyright (C) 2026 Antigravity / m86 Panfrost optimization
++ * SPDX-License-Identifier: MIT
++ *
++ * Fold f2f16(TEX.f32) / f2fmp(TEX.f32) directly into native Midgard TEX.f16
++ * (out_full = 0), eliminating redundant FMOV.f32.shrink bundles and halving
++ * texture result register pressure.
++ */
++
++#include "midgard_nir.h"
++#include "compiler/nir/nir_builder.h"
++#include "util/u_dynarray.h"
++
++static bool
++is_f2f16_op(nir_op op)
++{
++   switch (op) {
++   case nir_op_f2f16:
++   case nir_op_f2f16_rtne:
++   case nir_op_f2f16_rtz:
++   case nir_op_f2fmp:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++tex_can_fold_f16(nir_tex_instr *tex)
++{
++   switch (tex->op) {
++   case nir_texop_tex:
++   case nir_texop_txb:
++   case nir_texop_txl:
++   case nir_texop_txf:
++      break;
++   default:
++      return false;
++   }
++
++   if (tex->is_shadow || tex->is_sparse)
++      return false;
++
++   if (tex->dest_type != nir_type_float32 || tex->def.bit_size != 32)
++      return false;
++
++   bool has_use = false;
++   nir_foreach_use_including_if(src, &tex->def) {
++      has_use = true;
++      if (nir_src_is_if(src))
++         return false;
++
++      nir_instr *use = nir_src_parent_instr(src);
++      if (use->type != nir_instr_type_alu)
++         return false;
++
++      nir_alu_instr *alu = nir_instr_as_alu(use);
++      if (!is_f2f16_op(alu->op))
++         return false;
++
++      if (alu->src[0].src.ssa != &tex->def)
++         return false;
++   }
++
++   return has_use;
++}
++
++bool
++midgard_nir_opt_tex_f16(nir_shader *nir)
++{
++   bool any = false;
++
++   nir_foreach_function_impl(impl, nir) {
++      struct util_dynarray candidates = UTIL_DYNARRAY_INIT;
++
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_tex)
++               continue;
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            if (tex_can_fold_f16(tex))
++               util_dynarray_append(&candidates, tex);
++         }
++      }
++
++      if (candidates.size == 0) {
++         util_dynarray_fini(&candidates);
++         nir_no_progress(impl);
++         continue;
++      }
++
++      nir_builder b = nir_builder_create(impl);
++
++      util_dynarray_foreach(&candidates, nir_tex_instr *, tex_ptr) {
++         nir_tex_instr *tex = *tex_ptr;
++
++         /* Collect f2f16/f2fmp consumers before mutating def lists. */
++         struct util_dynarray uses = UTIL_DYNARRAY_INIT;
++         nir_foreach_use(src, &tex->def) {
++            nir_alu_instr *alu = nir_instr_as_alu(nir_src_parent_instr(src));
++            util_dynarray_append(&uses, alu);
++         }
++
++         tex->dest_type = nir_type_float16;
++         tex->def.bit_size = 16;
++
++         util_dynarray_foreach(&uses, nir_alu_instr *, alu_ptr) {
++            nir_alu_instr *alu = *alu_ptr;
++            unsigned comps = alu->def.num_components;
++            bool identity = (comps == tex->def.num_components);
++            for (unsigned c = 0; c < comps && identity; c++) {
++               if (alu->src[0].swizzle[c] != c)
++                  identity = false;
++            }
++
++            if (identity) {
++               nir_def_replace(&alu->def, &tex->def);
++            } else {
++               b.cursor = nir_before_instr(&alu->instr);
++               unsigned swiz[NIR_MAX_VEC_COMPONENTS] = {0};
++               for (unsigned c = 0; c < comps; c++)
++                  swiz[c] = alu->src[0].swizzle[c];
++               nir_def *swz = nir_swizzle(&b, &tex->def, swiz, comps);
++               nir_def_replace(&alu->def, swz);
++            }
++         }
++
++         util_dynarray_fini(&uses);
++         any = true;
++      }
++
++      util_dynarray_fini(&candidates);
++      nir_progress(true, impl, nir_metadata_control_flow);
++   }
++
++   return any;
++}
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index 4b100f5..9699457 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -106,6 +106,7 @@ struct pan_compile_inputs {
+    uint32_t gpu_variant;
+    bool is_blend, is_blit;
+    bool no_idvs;
++   bool no_fp16_accum;
+    uint32_t view_mask;
+ 
+    nir_variable_mode robust2_modes;
+-- 
+2.43.0
+

@@ -1,0 +1,295 @@
+From 0197dae46d911f3e7d91bf18d2cd0abbee7c86ec Mon Sep 17 00:00:00 2001
+From: panvk-v5-port <panvk@local>
+Date: Sun, 20 Dec 2026 21:55:38 +0000
+Subject: [PATCH 09/15] panvk/v5: fix FS UBO table clobber on stencil-only
+ draws, UBO entry limits, blend, and precision
+
+- Fix panvk_emit_tiler_dcd and panvk_draw_prepare_tiler_job clobbering the
+  previous draw's FS UBO descriptor table when a subsequent draw has
+  get_fs()==NULL (depth/stencil-only path mask), and harden
+  panvk_v5_bind_push_ubo with bounds check and copy-on-write on index change.
+- Clamp Midgard 12-bit UNIFORM_BUFFER.entries to [1, 4096] and report
+  maxUniformBufferRange = 64 KiB on PAN_ARCH == 5.
+- Fix panvk_v5_blend.c (.is_float, GENX(pan_blend_shader_fmt), gpu_id>>16).
+- Disable Midgard fp16_accum for >8-bit / float color attachments.
+- Use MALI_ATTRIBUTE_SPECIAL_POINT_COORD_MIN_Y and reserve 2 slots each for
+  PAN_VERTEX_ID / PAN_INSTANCE_ID attribute buffers on PAN_ARCH == 5.
+---
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c    | 27 ++++++++++++-------
+ src/panfrost/vulkan/midgard/panvk_v5_blend.c  |  5 ++--
+ src/panfrost/vulkan/panvk_cmd_desc_state.h    |  2 ++
+ src/panfrost/vulkan/panvk_vX_cmd_desc_state.c | 22 +++++++++++----
+ src/panfrost/vulkan/panvk_vX_descriptor_set.c |  8 ++++--
+ .../vulkan/panvk_vX_physical_device.c         |  2 +-
+ src/panfrost/vulkan/panvk_vX_shader.c         | 17 ++++++++++++
+ 7 files changed, 63 insertions(+), 20 deletions(-)
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 81b637d..561216d 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -504,7 +504,7 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
+             cfg.special = i == PANVK_VARY_BUF_FRAGCOORD
+                              ? MALI_ATTRIBUTE_SPECIAL_FRAG_COORD
+                           : i == PANVK_VARY_BUF_PNTCOORD
+-                             ? MALI_ATTRIBUTE_SPECIAL_POINT_COORD_MAX_Y
++                             ? MALI_ATTRIBUTE_SPECIAL_POINT_COORD_MIN_Y
+                              : MALI_ATTRIBUTE_SPECIAL_FRONT_FACING;
+          }
+          continue;
+@@ -713,7 +713,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
+ 
+    unsigned attrib_buf_count = (num_vbs + num_imgs) * 2;
+ #if PAN_ARCH == 5
+-   attrib_buf_count += 2;
++   attrib_buf_count += 4;
+ #endif
+    struct pan_ptr bufs = panvk_cmd_alloc_desc_array(
+       cmdbuf, attrib_buf_count + 1, ATTRIBUTE_BUFFER);
+@@ -795,7 +795,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
+    for (unsigned id = PAN_VERTEX_ID; id <= PAN_INSTANCE_ID; id++) {
+       if (id >= attrib_count)
+          continue;
+-      unsigned buf_i = attrib_buf_count - 2 + (id - PAN_VERTEX_ID);
++      unsigned buf_i = attrib_buf_count - 4 + (id - PAN_VERTEX_ID) * 2;
+       if (id == PAN_VERTEX_ID && draw->v5_deindexed) {
+          const struct vk_vertex_binding_state binding = {.stride = 4};
+          const struct panvk_attrib_buf ids = {
+@@ -1188,17 +1188,22 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
+       }
+ 
+ #if PAN_ARCH == 5
+-      if (cmdbuf->state.gfx.fs.shader) {
+-         const struct panvk_shader_variant *fs_var =
+-            panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
++      const struct panvk_shader_variant *fs_var =
++         panvk_shader_only_variant(get_fs(cmdbuf));
++      if (fs_var) {
+          panvk_v5_bind_push_ubo(cmdbuf, fs_var, &cmdbuf->state.gfx.fs.desc,
+                                 cmdbuf->state.gfx.fs.push_uniforms);
++         cfg.uniform_buffers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
++         cfg.push_uniforms = cmdbuf->state.gfx.fs.push_uniforms;
++         cfg.textures = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
++         cfg.samplers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
+       }
+-#endif
++#else
+       cfg.uniform_buffers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
+       cfg.push_uniforms = cmdbuf->state.gfx.fs.push_uniforms;
+       cfg.textures = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
+       cfg.samplers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
++#endif
+ 
+       cfg.occlusion_query = cmdbuf->state.gfx.occlusion_query.mode;
+       cfg.occlusion = cmdbuf->state.gfx.occlusion_query.ptr;
+@@ -1235,10 +1240,11 @@ panvk_draw_prepare_tiler_job(struct panvk_cmd_buffer *cmdbuf,
+                              struct panvk_draw_data *draw)
+ {
+    struct panvk_batch *batch = cmdbuf->cur_batch;
++   struct pan_ptr ptr;
++#if PAN_ARCH >= 6
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
++      panvk_shader_only_variant(get_fs(cmdbuf));
+    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
+-   struct pan_ptr ptr;
+    VkResult result = panvk_per_arch(meta_get_copy_desc_job)(
+       cmdbuf, fs, &cmdbuf->state.gfx.desc_state, fs_desc_state, 0, &ptr);
+ 
+@@ -1249,6 +1255,7 @@ panvk_draw_prepare_tiler_job(struct panvk_cmd_buffer *cmdbuf,
+       util_dynarray_append(&batch->jobs, ptr.cpu);
+ 
+    draw->jobs.frag_copy_desc = ptr;
++#endif
+ 
+    ptr = panvk_cmd_alloc_desc(cmdbuf, TILER_JOB);
+    util_dynarray_append(&batch->jobs, ptr.cpu);
+@@ -1352,7 +1359,7 @@ panvk_draw_prepare_fs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
+                                     struct panvk_draw_data *draw)
+ {
+    const struct panvk_shader_variant *fs =
+-      panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
++      panvk_shader_only_variant(get_fs(cmdbuf));
+    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
+    struct panvk_batch *batch = cmdbuf->cur_batch;
+    struct pan_ptr ptr;
+diff --git a/src/panfrost/vulkan/midgard/panvk_v5_blend.c b/src/panfrost/vulkan/midgard/panvk_v5_blend.c
+index c804ce1..a665400 100644
+--- a/src/panfrost/vulkan/midgard/panvk_v5_blend.c
++++ b/src/panfrost/vulkan/midgard/panvk_v5_blend.c
+@@ -90,10 +90,10 @@ panvk_v5_get_blend_shader(struct panvk_device *dev,
+    pan_postprocess_nir(nir, inputs.gpu_id);
+ 
+    enum pipe_format formats[8] = {0};
+-   formats[rt] = key.format;
++   formats[rt] = GENX(pan_blend_shader_fmt)(key.format);
+    NIR_PASS(_, nir, pan_nir_lower_framebuffer, formats,
+             pan_raw_format_mask_midgard(formats), MAX2(key.nr_samples, 1),
+-            inputs.gpu_id < 0x700);
++            (inputs.gpu_id >> 16) < 0x700);
+ 
+    VkResult result = panvk_v5_create_internal_shader(dev, nir, &inputs, &shader);
+    ralloc_free(nir);
+@@ -155,6 +155,7 @@ panvk_v5_blend_emit_descs(struct panvk_cmd_buffer *cmdbuf,
+          rt->nr_samples = MAX2(samples[i], 1);
+          rt->equation = (struct pan_blend_equation){
+             .blend_enable = att->blend_enable,
++            .is_float = util_format_is_float(rt->format),
+             .color_mask = att->write_mask,
+             .rgb_func = vk_blend_op_to_pipe(att->color_blend_op),
+             .rgb_src_factor = vk_blend_factor_to_pipe(att->src_color_blend_factor),
+diff --git a/src/panfrost/vulkan/panvk_cmd_desc_state.h b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+index c81e809..8c0c5d4 100644
+--- a/src/panfrost/vulkan/panvk_cmd_desc_state.h
++++ b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+@@ -36,6 +36,8 @@ struct panvk_shader_desc_state {
+    void *table_hosts[PANVK_BIFROST_DESC_TABLE_COUNT];
+    void *img_attrib_host;
+    uint64_t last_push_gpu;
++   uint32_t last_push_index;
++   uint32_t ubo_table_count;
+ #endif
+ #else
+    struct {
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+index 0b4f724..b7940bc 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+@@ -168,9 +168,13 @@ panvk_cmd_fill_dyn_ubos(const struct panvk_descriptor_state *desc_state,
+       assert(set);
+       assert(ubo_idx < ubo_count);
+ 
++      uint32_t dyn_entries = DIV_ROUND_UP(set->dyn_bufs[dyn_buf_idx].size, 16);
++#if PAN_ARCH == 5
++      dyn_entries = CLAMP(dyn_entries, 1u, 4096u);
++#endif
+       pan_pack(&ubos[ubo_idx], UNIFORM_BUFFER, cfg) {
+          cfg.pointer = set->dyn_bufs[dyn_buf_idx].dev_addr + dyn_buf_offset;
+-         cfg.entries = DIV_ROUND_UP(set->dyn_bufs[dyn_buf_idx].size, 16);
++         cfg.entries = dyn_entries;
+       }
+    }
+ }
+@@ -214,8 +218,11 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
+       shader_desc_state->tables[i] = ptr.gpu;
+ #if PAN_ARCH == 5
+       shader_desc_state->table_hosts[i] = ptr.cpu;
+-      if (i == PANVK_BIFROST_DESC_TABLE_UBO)
++      if (i == PANVK_BIFROST_DESC_TABLE_UBO) {
+          shader_desc_state->last_push_gpu = 0;
++         shader_desc_state->last_push_index = UINT32_MAX;
++         shader_desc_state->ubo_table_count = desc_count;
++      }
+ #endif
+ 
+       if (i == PANVK_BIFROST_DESC_TABLE_UBO)
+@@ -499,7 +506,11 @@ panvk_v5_bind_push_ubo(struct panvk_cmd_buffer *cmdbuf,
+       state->table_hosts[PANVK_BIFROST_DESC_TABLE_UBO];
+    if (!ubos)
+       return;
+-   if (state->last_push_gpu != 0 && state->last_push_gpu != push_gpu) {
++   unsigned index = shader->info.ubo_count - 1;
++   if (index >= state->ubo_table_count)
++      return;
++   if (state->last_push_gpu != 0 &&
++       (state->last_push_gpu != push_gpu || state->last_push_index != index)) {
+       size_t tbl_bytes = shader->info.ubo_count * pan_size(UNIFORM_BUFFER);
+       struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
+          cmdbuf, desc, tbl_bytes, PANVK_DESCRIPTOR_SIZE);
+@@ -509,15 +520,16 @@ panvk_v5_bind_push_ubo(struct panvk_cmd_buffer *cmdbuf,
+                    (shader->info.ubo_count - 1) * pan_size(UNIFORM_BUFFER));
+          state->tables[PANVK_BIFROST_DESC_TABLE_UBO] = ptr.gpu;
+          state->table_hosts[PANVK_BIFROST_DESC_TABLE_UBO] = ptr.cpu;
++         state->ubo_table_count = shader->info.ubo_count;
+          ubos = ptr.cpu;
+       }
+    }
+-   unsigned index = shader->info.ubo_count - 1;
+    unsigned bytes = MAX2(shader->fau.total_count * 8u, 16u);
+    pan_pack(&ubos[index], UNIFORM_BUFFER, cfg) {
+       cfg.pointer = push_gpu;
+-      cfg.entries = DIV_ROUND_UP(bytes, 16u);
++      cfg.entries = CLAMP(DIV_ROUND_UP(bytes, 16u), 1u, 4096u);
+    }
+    state->last_push_gpu = push_gpu;
++   state->last_push_index = index;
+ }
+ #endif
+diff --git a/src/panfrost/vulkan/panvk_vX_descriptor_set.c b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+index 03b8c4b..c334705 100644
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+@@ -194,9 +194,13 @@ write_buffer_desc(struct panvk_descriptor_set *set,
+          uint32_t pad[6];
+       } padded_desc = {0};
+ 
++      uint32_t ubo_entries = DIV_ROUND_UP(range, 16);
++#if PAN_ARCH == 5
++      ubo_entries = CLAMP(ubo_entries, 1u, 4096u);
++#endif
+       pan_pack(&padded_desc.ubo, UNIFORM_BUFFER, cfg) {
+          cfg.pointer = panvk_buffer_gpu_ptr(buffer, info->offset);
+-         cfg.entries = DIV_ROUND_UP(range, 16);
++         cfg.entries = ubo_entries;
+       }
+ 
+       write_desc(set, binding, elem, &padded_desc, NO_SUBDESC);
+@@ -490,7 +494,7 @@ panvk_init_iub(struct panvk_descriptor_set *set, uint32_t binding,
+ 
+    pan_pack(&padded_desc.ubo, UNIFORM_BUFFER, cfg) {
+       cfg.pointer = iub_data_dev;
+-      cfg.entries = iub_size_dev;
++      cfg.entries = PAN_ARCH == 5 ? CLAMP(DIV_ROUND_UP(iub_size_dev, 16u), 1u, 4096u) : iub_size_dev;
+    }
+    write_desc(set, binding, 0, &padded_desc, NO_SUBDESC);
+ #else
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index b5b03ee..35c2e08 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -717,7 +717,7 @@ panvk_per_arch(get_physical_device_properties)(
+       /* Each uniform entry is 16-byte and the number of entries is encoded in a
+        * 12-bit field, with the minus(1) modifier, which gives 2^20.
+        */
+-      .maxUniformBufferRange = 1 << 20,
++      .maxUniformBufferRange = PAN_ARCH == 5 ? (1 << 16) : (1 << 20),
+       /* Storage buffer access is lowered to globals, so there's no limit here,
+        * except for the SW-descriptor we use to encode storage buffer
+        * descriptors, where the size is a 32-bit field.
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 4d00efe..f557861 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1341,12 +1341,29 @@ panvk_compile_shader(struct panvk_device *dev,
+    if (info->robustness->storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
+       robust2_modes |= nir_var_mem_ssbo;
+ 
++   bool no_fp16_accum = false;
++#if PAN_ARCH == 5
++   if (info->stage == MESA_SHADER_FRAGMENT && state && state->rp) {
++      for (unsigned i = 0; i < state->rp->color_attachment_count; i++) {
++         VkFormat fmt = state->rp->color_attachment_formats[i];
++         if (fmt == VK_FORMAT_UNDEFINED)
++            continue;
++         enum pipe_format pfmt = vk_format_to_pipe_format(fmt);
++         if (util_format_is_float(pfmt) ||
++             util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 0) > 8) {
++            no_fp16_accum = true;
++            break;
++         }
++      }
++   }
++#endif
+    struct pan_compile_inputs inputs = {
+       .gpu_id = phys_dev->kmod.dev->props.gpu_id,
+       .gpu_variant = phys_dev->kmod.dev->props.gpu_variant,
+       .view_mask = (state && state->rp) ? state->rp->view_mask : 0,
+       .robust2_modes = robust2_modes,
+       .robust_descriptors = dev->vk.enabled_features.nullDescriptor,
++      .no_fp16_accum = no_fp16_accum,
+    };
+ 
+    switch (info->stage) {
+-- 
+2.43.0
+

@@ -1,0 +1,260 @@
+From dfb8ec1081734276442cf76ddd49a6ddac51254c Mon Sep 17 00:00:00 2001
+From: panvk-v5-port <panvk@local>
+Date: Sun, 20 Dec 2026 17:27:42 +0000
+Subject: [PATCH 04/15] panvk/v5: fix bring-up assertions, int64 shift loop,
+ and partial-tile border preload
+
+---
+ .../compiler/midgard/midgard_compile.h        |  3 +-
+ src/panfrost/compiler/pan_compiler.c          |  3 +-
+ src/panfrost/lib/pan_fb.c                     | 29 +++++-
+ .../vulkan/midgard/panvk_v5_cmd_fb_preload.c  | 97 ++++++++++++++-----
+ src/panfrost/vulkan/panvk_vX_shader.c         |  4 +
+ 5 files changed, 108 insertions(+), 28 deletions(-)
+
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.h b/src/panfrost/compiler/midgard/midgard_compile.h
+index be605f0..3bc2226 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.h
++++ b/src/panfrost/compiler/midgard/midgard_compile.h
+@@ -79,8 +79,7 @@ static const nir_shader_compiler_options midgard_nir_options = {
+    .lower_pack_64_2x32_split = true,
+    .lower_unpack_64_2x32_split = true,
+    .lower_int64_options = nir_lower_imul_2x32_64 | nir_lower_icmp64 |
+-                          nir_lower_divmod64 | nir_lower_imul64 |
+-                          nir_lower_shift64,
++                          nir_lower_divmod64,
+ 
+    .lower_doubles_options = nir_lower_dmod,
+ 
+diff --git a/src/panfrost/compiler/pan_compiler.c b/src/panfrost/compiler/pan_compiler.c
+index 5344fe5..469f663 100644
+--- a/src/panfrost/compiler/pan_compiler.c
++++ b/src/panfrost/compiler/pan_compiler.c
+@@ -67,7 +67,8 @@ pan_preprocess_nir(nir_shader *nir, unsigned gpu_id)
+ void
+ pan_optimize_nir(nir_shader *nir, unsigned gpu_id)
+ {
+-   assert(pan_arch(gpu_id) >= 6);
++   if (pan_arch(gpu_id) <= 5)
++      return;
+    bifrost_optimize_nir(nir, gpu_id);
+ }
+ 
+diff --git a/src/panfrost/lib/pan_fb.c b/src/panfrost/lib/pan_fb.c
+index f9b6c85..821b87c 100644
+--- a/src/panfrost/lib/pan_fb.c
++++ b/src/panfrost/lib/pan_fb.c
+@@ -785,8 +785,33 @@ GENX(pan_emit_fb_desc)(const struct pan_fb_desc_info *info, void *out)
+    }
+ 
+ #if PAN_ARCH <= 5
+-   /* TODO: Midgard tiler */
+-   assert(info->tiler_ctx == NULL);
++   if (info->tiler_ctx) {
++      const struct pan_tiler_context *tiler_ctx = info->tiler_ctx;
++      bool hierarchy = !tiler_ctx->midgard.no_hierarchical_tiling;
++      assert(tiler_ctx->midgard.polygon_list);
++      pan_section_pack(&fbd, FRAMEBUFFER, TILER, cfg) {
++         unsigned header_size;
++         if (tiler_ctx->midgard.disable) {
++            cfg.hierarchy_mask =
++               hierarchy ? MALI_MIDGARD_TILER_DISABLED : MALI_MIDGARD_TILER_USER;
++            header_size = MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE;
++            cfg.polygon_list_size = header_size + (hierarchy ? 0 : 4);
++            cfg.heap_start = tiler_ctx->midgard.polygon_list;
++            cfg.heap_end = tiler_ctx->midgard.polygon_list;
++         } else {
++            cfg.hierarchy_mask = pan_choose_hierarchy_mask(
++               fb->width_px, fb->height_px, tiler_ctx->midgard.vertex_count, hierarchy);
++            header_size = pan_tiler_header_size(fb->width_px, fb->height_px,
++                                                cfg.hierarchy_mask, hierarchy);
++            cfg.polygon_list_size = pan_tiler_full_size(
++               fb->width_px, fb->height_px, cfg.hierarchy_mask, hierarchy);
++            cfg.heap_start = tiler_ctx->midgard.heap.start;
++            cfg.heap_end = cfg.heap_start + tiler_ctx->midgard.heap.size;
++         }
++         cfg.polygon_list = tiler_ctx->midgard.polygon_list;
++         cfg.polygon_list_body = cfg.polygon_list + header_size;
++      }
++   }
+ 
+    /* All weights set to 0, nothing to do here */
+    pan_section_pack(&fbd, FRAMEBUFFER, TILER_WEIGHTS, w);
+diff --git a/src/panfrost/vulkan/midgard/panvk_v5_cmd_fb_preload.c b/src/panfrost/vulkan/midgard/panvk_v5_cmd_fb_preload.c
+index aa83253..d742821 100644
+--- a/src/panfrost/vulkan/midgard/panvk_v5_cmd_fb_preload.c
++++ b/src/panfrost/vulkan/midgard/panvk_v5_cmd_fb_preload.c
+@@ -122,15 +122,17 @@ get_preload_shader(struct panvk_device *dev, const struct preload_key *key,
+ }
+ 
+ static VkResult
+-emit_preload(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *fb,
+-             const struct pan_fb_load *load, uint32_t mask, bool zs)
++emit_preload_rect(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *fb,
++                  const struct pan_fb_load *load, uint32_t mask, bool zs,
++                  const struct pan_fb_bbox *scissor)
+ {
+    struct panvk_batch *batch = cmdbuf->cur_batch;
+    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   const bool has_border = pan_fb_has_partial_tiles(fb);
+    bool preload_z = zs && (load->z.in_bounds_load == PAN_FB_LOAD_IMAGE ||
+-                           load->z.border_load == PAN_FB_LOAD_IMAGE);
++                           (has_border && load->z.border_load == PAN_FB_LOAD_IMAGE));
+    bool preload_s = zs && (load->s.in_bounds_load == PAN_FB_LOAD_IMAGE ||
+-                           load->s.border_load == PAN_FB_LOAD_IMAGE);
++                           (has_border && load->s.border_load == PAN_FB_LOAD_IMAGE));
+ 
+    struct preload_key key = {
+       .type = PANVK_META_OBJECT_KEY_V5_FB_PRELOAD_SHADER,
+@@ -257,10 +259,10 @@ emit_preload(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *fb,
+       cfg.magnify_nearest = true;
+    }
+    pan_cast_and_pack(viewport.cpu, VIEWPORT, cfg) {
+-      cfg.scissor_minimum_x = fb->tiling_area_px.min_x;
+-      cfg.scissor_minimum_y = fb->tiling_area_px.min_y;
+-      cfg.scissor_maximum_x = fb->tiling_area_px.max_x;
+-      cfg.scissor_maximum_y = fb->tiling_area_px.max_y;
++      cfg.scissor_minimum_x = scissor->min_x;
++      cfg.scissor_minimum_y = scissor->min_y;
++      cfg.scissor_maximum_x = scissor->max_x;
++      cfg.scissor_maximum_y = scissor->max_y;
+    }
+    pan_cast_and_pack(rsd.cpu, RENDERER_STATE, cfg) {
+       pan_shader_prepare_rsd(&shader->info,
+@@ -349,6 +351,34 @@ emit_preload(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *fb,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++emit_preload_border_strips(struct panvk_cmd_buffer *cmdbuf,
++                           const struct pan_fb_layout *fb,
++                           const struct pan_fb_load *load,
++                           uint32_t mask, bool is_zs)
++{
++   const struct pan_fb_bbox t = fb->tiling_area_px;
++   const struct pan_fb_bbox r = fb->render_area_px;
++   struct pan_fb_bbox strips[4];
++   unsigned n = 0;
++
++   if (r.min_y > t.min_y)
++      strips[n++] = (struct pan_fb_bbox){ t.min_x, t.min_y, t.max_x, r.min_y - 1 };
++   if (r.max_y < t.max_y)
++      strips[n++] = (struct pan_fb_bbox){ t.min_x, r.max_y + 1, t.max_x, t.max_y };
++   if (r.min_x > t.min_x)
++      strips[n++] = (struct pan_fb_bbox){ t.min_x, r.min_y, r.min_x - 1, r.max_y };
++   if (r.max_x < t.max_x)
++      strips[n++] = (struct pan_fb_bbox){ r.max_x + 1, r.min_y, t.max_x, r.max_y };
++
++   for (unsigned i = 0; i < n; i++) {
++      VkResult res = emit_preload_rect(cmdbuf, fb, load, mask, is_zs, &strips[i]);
++      if (res != VK_SUCCESS)
++         return res;
++   }
++   return VK_SUCCESS;
++}
++
+ VkResult
+ panvk_v5_cmd_get_frame_shaders(struct panvk_cmd_buffer *cmdbuf,
+                                const struct pan_fb_layout *fb,
+@@ -360,20 +390,26 @@ panvk_v5_cmd_get_frame_shaders(struct panvk_cmd_buffer *cmdbuf,
+    if (!load)
+       return VK_SUCCESS;
+ 
+-   uint32_t mask = 0;
++   const bool has_border = pan_fb_has_partial_tiles(fb);
++   uint32_t full_mask = 0;
++   uint32_t border_mask = 0;
+    for (unsigned rt = 0; rt < fb->rt_count; rt++) {
+-      if ((load->rts[rt].in_bounds_load == PAN_FB_LOAD_IMAGE ||
+-           load->rts[rt].border_load == PAN_FB_LOAD_IMAGE) &&
+-          load->rts[rt].iview)
+-         mask |= BITFIELD_BIT(rt);
++      if (!load->rts[rt].iview)
++         continue;
++      if (load->rts[rt].in_bounds_load == PAN_FB_LOAD_IMAGE)
++         full_mask |= BITFIELD_BIT(rt);
++      else if (has_border && load->rts[rt].border_load == PAN_FB_LOAD_IMAGE)
++         border_mask |= BITFIELD_BIT(rt);
+    }
+-   bool zs = ((load->z.in_bounds_load == PAN_FB_LOAD_IMAGE ||
+-               load->z.border_load == PAN_FB_LOAD_IMAGE) && load->z.iview) ||
+-             ((load->s.in_bounds_load == PAN_FB_LOAD_IMAGE ||
+-               load->s.border_load == PAN_FB_LOAD_IMAGE) &&
+-              (load->s.iview || load->z.iview));
+-
+-   if (!mask && !zs)
++   bool zs_full = (load->z.in_bounds_load == PAN_FB_LOAD_IMAGE && load->z.iview) ||
++                  (load->s.in_bounds_load == PAN_FB_LOAD_IMAGE &&
++                   (load->s.iview || load->z.iview));
++   bool zs_border = has_border && !zs_full &&
++                    ((load->z.border_load == PAN_FB_LOAD_IMAGE && load->z.iview) ||
++                     (load->s.border_load == PAN_FB_LOAD_IMAGE &&
++                      (load->s.iview || load->z.iview)));
++
++   if (!full_mask && !border_mask && !zs_full && !zs_border)
+       return VK_SUCCESS;
+ 
+    VkResult result = panvk_v5_cmd_alloc_tls_desc(cmdbuf, true);
+@@ -382,10 +418,25 @@ panvk_v5_cmd_get_frame_shaders(struct panvk_cmd_buffer *cmdbuf,
+ 
+    /* Injection prepends jobs: insert color first so depth/stencil executes
+     * before color and both execute before application tiler jobs. */
+-   if (mask) {
+-      result = emit_preload(cmdbuf, fb, load, mask, false);
++   if (full_mask) {
++      result = emit_preload_rect(cmdbuf, fb, load, full_mask, false, &fb->tiling_area_px);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   if (border_mask) {
++      result = emit_preload_border_strips(cmdbuf, fb, load, border_mask, false);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   if (zs_full) {
++      result = emit_preload_rect(cmdbuf, fb, load, 0, true, &fb->tiling_area_px);
+       if (result != VK_SUCCESS)
+          return result;
+    }
+-   return zs ? emit_preload(cmdbuf, fb, load, 0, true) : VK_SUCCESS;
++   if (zs_border) {
++      result = emit_preload_border_strips(cmdbuf, fb, load, 0, true);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   return VK_SUCCESS;
+ }
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 7ce9cc8..da5a9c2 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1028,10 +1028,12 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+       shader->asm_str = asm_str;
+    }
+ 
++#if PAN_ARCH >= 6
+    /* We need to update info.push.count because it's used to initialize the
+     * RSD in pan_shader_prepare_rsd().
+     */
+    shader->info.push.count = shader->fau.total_count * 2;
++#endif
+ 
+ #if PAN_ARCH < 9
+    /* Patch the descriptor count */
+@@ -1467,11 +1469,13 @@ panvk_compile_shader(struct panvk_device *dev,
+       nir_assign_io_var_locations(nir, nir_var_shader_out);
+       panvk_lower_nir_io(nir);
+ 
++#if PAN_ARCH >= 6
+       /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
+        * to a driver-provided FAU instead of using the blend descriptors
+        * uploaded by the hardware.  See panvk_vX_blend.c for details.
+        */
+       NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false);
++#endif
+ 
+       variant->own_bin = true;
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,242 @@
+From bd8847ac1215645887ede60d9177591768b4351c Mon Sep 17 00:00:00 2001
+From: panvk-v5-port <panvk@local>
+Date: Sun, 20 Dec 2026 22:03:02 +0000
+Subject: [PATCH 10/15] panvk/v5: promote Midgard arch-5 to Vulkan 1.3 with
+ subgroupSize=1 lowering
+
+- Promote PAN_ARCH == 5 apiVersion to Vulkan 1.3 (VK_MAKE_API_VERSION(0, 1, 3, ...)).
+- Enable mandatory Vulkan 1.2/1.3 extensions for arch-5 (KHR_spirv_1_4,
+  KHR_maintenance4, EXT_subgroup_size_control) while honestly gating
+  unsupported subgroup-beyond-basic, demote, and update-after-bind IUB features
+  to PAN_ARCH >= 6 / >= 9 / >= 10.
+- Add panvk_v5_lower_subgroup_size_1_instr NIR pass between
+  nir_lower_system_values and nir_lower_compute_system_values to lower all
+  VK_SUBGROUP_FEATURE_BASIC_BIT intrinsics (subgroupSize=1, invocation=0,
+  elect=true, subgroupID=localIdx, numSubgroups=wgSize, masks, subgroup barrier).
+- Verified 42/42 hardware tests PASS on Mali-T760 MC8 (timeline semaphores,
+  host query reset, maintenance4, copy_commands2, synchronization2,
+  dynamicRendering + extendedDynamicState, inlineUniformBlock, SPIR-V 1.6
+  subgroupSize=1 compute).
+---
+ .../vulkan/panvk_vX_physical_device.c         | 32 ++++----
+ src/panfrost/vulkan/panvk_vX_shader.c         | 75 +++++++++++++++++++
+ 2 files changed, 91 insertions(+), 16 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 35c2e08..b1f52e0 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -78,7 +78,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .KHR_maintenance1 = true,
+       .KHR_maintenance2 = true,
+       .KHR_maintenance3 = true,
+-      .KHR_maintenance4 = has_vk1_1,
++      .KHR_maintenance4 = has_vk1_1 || PAN_ARCH == 5,
+       .KHR_maintenance5 = has_vk1_1,
+       .KHR_maintenance6 = has_vk1_1,
+       .KHR_maintenance7 = has_vk1_1,
+@@ -110,7 +110,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .KHR_shader_subgroup_rotate = PAN_ARCH >= 6,
+       .KHR_shader_subgroup_uniform_control_flow = has_vk1_1,
+       .KHR_shader_terminate_invocation = true,
+-      .KHR_spirv_1_4 = PAN_ARCH >= 10,
++      .KHR_spirv_1_4 = PAN_ARCH == 5 || PAN_ARCH >= 10,
+       .KHR_storage_buffer_storage_class = true,
+ #ifdef PANVK_USE_WSI_PLATFORM
+       .KHR_present_id = true,
+@@ -192,7 +192,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_shader_stencil_export = true,
+       .EXT_shader_subgroup_ballot = PAN_ARCH >= 6,
+       .EXT_shader_subgroup_vote = PAN_ARCH >= 6,
+-      .EXT_subgroup_size_control = has_vk1_1,
++      .EXT_subgroup_size_control = has_vk1_1 || PAN_ARCH == 5,
+       .EXT_texel_buffer_alignment = true,
+       .EXT_astc_decode_mode = PAN_ARCH >= 9,
+       .EXT_texture_compression_astc_hdr = true,
+@@ -382,7 +382,7 @@ panvk_per_arch(get_physical_device_features)(
+       .scalarBlockLayout = true,
+       .imagelessFramebuffer = true,
+       .uniformBufferStandardLayout = true,
+-      .shaderSubgroupExtendedTypes = true,
++      .shaderSubgroupExtendedTypes = PAN_ARCH >= 6,
+       .separateDepthStencilLayouts = true,
+       .hostQueryReset = true,
+       .timelineSemaphore = true,
+@@ -396,15 +396,15 @@ panvk_per_arch(get_physical_device_features)(
+       .vulkanMemoryModelAvailabilityVisibilityChains = true,
+       .shaderOutputViewportIndex = false,
+       .shaderOutputLayer = false,
+-      .subgroupBroadcastDynamicId = true,
++      .subgroupBroadcastDynamicId = PAN_ARCH >= 6,
+ 
+       /* Vulkan 1.3 */
+       .robustImageAccess = true,
+       .inlineUniformBlock = true,
+-      .descriptorBindingInlineUniformBlockUpdateAfterBind = true,
++      .descriptorBindingInlineUniformBlockUpdateAfterBind = PAN_ARCH >= 9,
+       .pipelineCreationCacheControl = true,
+       .privateData = true,
+-      .shaderDemoteToHelperInvocation = true,
++      .shaderDemoteToHelperInvocation = PAN_ARCH >= 6,
+       .shaderTerminateInvocation = true,
+       .subgroupSizeControl = true,
+       .computeFullSubgroups = true,
+@@ -421,8 +421,8 @@ panvk_per_arch(get_physical_device_features)(
+ 
+       /* Vulkan 1.4 */
+       .globalPriorityQuery = true,
+-      .shaderSubgroupRotate = true,
+-      .shaderSubgroupRotateClustered = true,
++      .shaderSubgroupRotate = PAN_ARCH >= 6,
++      .shaderSubgroupRotateClustered = PAN_ARCH >= 6,
+       .shaderFloatControls2 = true,
+       .shaderExpectAssume = true,
+       .rectangularLines = true,
+@@ -535,16 +535,16 @@ panvk_per_arch(get_physical_device_features)(
+       .shaderDeviceClock = device->kmod.dev->props.timestamp_device_coherent,
+ 
+       /* VK_KHR_shader_quad_control */
+-      .shaderQuadControl = true,
++      .shaderQuadControl = PAN_ARCH >= 10,
+ 
+       /* VK_KHR_shader_relaxed_extended_instruction */
+       .shaderRelaxedExtendedInstruction = true,
+ 
+       /* VK_KHR_shader_maximal_reconvergence */
+-      .shaderMaximalReconvergence = true,
++      .shaderMaximalReconvergence = PAN_ARCH >= 10,
+ 
+       /* VK_KHR_shader_subgroup_uniform_control_flow */
+-      .shaderSubgroupUniformControlFlow = true,
++      .shaderSubgroupUniformControlFlow = PAN_ARCH >= 10,
+ 
+       /* VK_EXT_shader_module_identifier */
+       .shaderModuleIdentifier = true,
+@@ -634,7 +634,7 @@ get_api_version()
+       return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
+ 
+    if (PAN_ARCH == 5)
+-      return VK_MAKE_API_VERSION(0, 1, 1, VK_HEADER_VERSION);
++      return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
+ 
+    return VK_MAKE_API_VERSION(0, 1, 0, VK_HEADER_VERSION);
+ }
+@@ -1021,11 +1021,11 @@ panvk_per_arch(get_physical_device_properties)(
+       .maxPerStageDescriptorInlineUniformBlocks =
+          MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS,
+       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks =
+-         MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS,
++         PAN_ARCH >= 9 ? MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS : 0,
+       .maxDescriptorSetInlineUniformBlocks =
+          MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS,
+       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks =
+-         MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS,
++         PAN_ARCH >= 9 ? MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS : 0,
+       .maxInlineUniformTotalSize =
+          MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS * MAX_INLINE_UNIFORM_BLOCK_SIZE,
+       .integerDotProduct8BitUnsignedAccelerated = false,
+@@ -1220,7 +1220,7 @@ panvk_per_arch(get_physical_device_properties)(
+       VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
+ 
+       /* Only if vk1.1+ is supported */
+-#if PAN_ARCH >= 10
++#if PAN_ARCH == 5 || PAN_ARCH >= 10
+       /*  Vulkan 1.1 */
+       VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index f557861..c2c7a13 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -381,6 +381,76 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
+    };
+ }
+ 
++#if PAN_ARCH == 5
++static bool
++panvk_v5_lower_subgroup_size_1_instr(nir_builder *b, nir_intrinsic_instr *intr,
++                                     UNUSED void *data)
++{
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *rep = NULL;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_subgroup_size:
++      rep = nir_imm_int(b, 1);
++      break;
++   case nir_intrinsic_load_subgroup_invocation:
++      rep = nir_imm_int(b, 0);
++      break;
++   case nir_intrinsic_elect:
++      rep = nir_imm_true(b);
++      break;
++   case nir_intrinsic_load_subgroup_id:
++      rep = b->shader->info.stage == MESA_SHADER_COMPUTE
++               ? nir_load_local_invocation_index(b)
++               : nir_imm_int(b, 0);
++      break;
++   case nir_intrinsic_load_num_subgroups:
++      if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
++         nir_def *wg = nir_load_workgroup_size(b);
++         rep = nir_imul(b, nir_imul(b, nir_channel(b, wg, 0),
++                                       nir_channel(b, wg, 1)),
++                           nir_channel(b, wg, 2));
++      } else {
++         rep = nir_imm_int(b, 1);
++      }
++      break;
++   case nir_intrinsic_load_subgroup_eq_mask:
++   case nir_intrinsic_load_subgroup_le_mask:
++   case nir_intrinsic_load_subgroup_ge_mask: {
++      nir_def *comps[4];
++      comps[0] = nir_imm_intN_t(b, 1, intr->def.bit_size);
++      for (unsigned i = 1; i < intr->def.num_components; i++)
++         comps[i] = nir_imm_intN_t(b, 0, intr->def.bit_size);
++      rep = nir_vec(b, comps, intr->def.num_components);
++      break;
++   }
++   case nir_intrinsic_load_subgroup_lt_mask:
++   case nir_intrinsic_load_subgroup_gt_mask:
++      rep = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
++      break;
++   case nir_intrinsic_barrier: {
++      mesa_scope exec = nir_intrinsic_execution_scope(intr);
++      mesa_scope mem = nir_intrinsic_memory_scope(intr);
++      if (exec == SCOPE_SUBGROUP && mem <= SCOPE_SUBGROUP) {
++         nir_instr_remove(&intr->instr);
++         return true;
++      }
++      if (exec == SCOPE_SUBGROUP) {
++         nir_intrinsic_set_execution_scope(intr, SCOPE_NONE);
++         return true;
++      }
++      return false;
++   }
++   default:
++      return false;
++   }
++   if (rep) {
++      nir_def_replace(&intr->def, rep);
++      return true;
++   }
++   return false;
++}
++#endif
++
+ static void
+ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+                      nir_shader *nir,
+@@ -444,6 +514,11 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+    NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &mdg_sysvals);
+ #endif
+    NIR_PASS(_, nir, nir_lower_system_values);
++#if PAN_ARCH == 5
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
++            panvk_v5_lower_subgroup_size_1_instr,
++            nir_metadata_control_flow, NULL);
++#endif
+ 
+    nir_lower_compute_system_values_options options = {
+       .has_base_workgroup_id = true,
+-- 
+2.43.0
+

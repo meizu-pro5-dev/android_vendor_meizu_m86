@@ -1,0 +1,348 @@
+From 48f716c6578afa46c383808f7539b9be7f1190a8 Mon Sep 17 00:00:00 2001
+From: panvk-v5-port <panvk@local>
+Date: Sun, 20 Dec 2026 17:29:47 +0000
+Subject: [PATCH 05/15] midgard/panvk: port Knifethrower CTS compiler fixes and
+ arch-5 limits
+
+---
+ .../compiler/midgard/midgard_compile.c        | 68 +++++++++++++++++++
+ .../compiler/midgard/midgard_nir_algebraic.py | 15 ++++
+ src/panfrost/compiler/midgard/midgard_ra.c    | 38 ++++++++++-
+ .../compiler/midgard/midgard_schedule.c       |  8 ++-
+ src/panfrost/compiler/midgard/mir.c           |  3 +
+ .../compiler/pan_nir_lower_framebuffer.c      |  8 ++-
+ .../vulkan/panvk_vX_physical_device.c         | 11 +--
+ 7 files changed, 141 insertions(+), 10 deletions(-)
+
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+index 5436505..06f6eaf 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.c
++++ b/src/panfrost/compiler/midgard/midgard_compile.c
+@@ -336,6 +336,8 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
+       bit_size = 8;
+    else if ((bytes & 2) || (align == 2))
+       bit_size = 16;
++   else if (bit_size == 64 && !(bytes & 7) && align >= 8)
++      bit_size = 64;
+    else if (bit_size >= 32)
+       bit_size = 32;
+ 
+@@ -355,6 +357,21 @@ lower_vec816_alu(const nir_instr *instr, const void *cb_data)
+    return 4;
+ }
+ 
++static bool
++midgard_lower_shared_cmpxchg(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_shared_atomic_swap)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *offset = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
++   nir_def *addr = nir_iadd(b, nir_load_shared_base_ptr(b, 1, 64), nir_u2u64(b, offset));
++   nir_def *res = nir_global_atomic_swap(b, intr->def.bit_size, addr, intr->src[1].ssa,
++                                         intr->src[2].ssa,
++                                         .atomic_op = nir_intrinsic_atomic_op(intr));
++   nir_def_replace(&intr->def, res);
++   return true;
++}
++
+ void
+ midgard_preprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
+ {
+@@ -471,6 +488,9 @@ midgard_postprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
+    NIR_PASS(_, nir, nir_lower_frexp);
+    NIR_PASS(_, nir, midgard_nir_lower_global_load);
+ 
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, midgard_lower_shared_cmpxchg,
++            nir_metadata_control_flow, NULL);
++
+    NIR_PASS(_, nir, nir_lower_int64);
+    /* bit_count and bitfield_reverse: GL state tracker runs this, Vulkan must. */
+    NIR_PASS(_, nir, nir_lower_alu);
+@@ -1583,6 +1603,20 @@ emit_fragment_store(compiler_context *ctx, unsigned src, unsigned src_z,
+    br->branch.target_block = ctx->block_count - 1;
+ }
+ 
++static void
++emit_shared_base_ptr(compiler_context *ctx, nir_intrinsic_instr *instr)
++{
++   unsigned reg = nir_def_index(&instr->def);
++   midgard_instruction ins = m_ldst_mov(reg, 0);
++   ins.mask = mask_of(2);
++   ins.swizzle[0][0] = COMPONENT_Z;
++   ins.swizzle[0][1] = COMPONENT_W;
++   ins.swizzle[0][2] = COMPONENT_Z;
++   ins.swizzle[0][3] = COMPONENT_W;
++   ins.load_store.arg_reg = REGISTER_LDST_LOCAL_STORAGE_PTR;
++   emit_mir_instruction(ctx, &ins);
++}
++
+ static void
+ emit_compute_builtin(compiler_context *ctx, nir_intrinsic_instr *instr)
+ {
+@@ -2042,6 +2076,10 @@ emit_intrinsic(compiler_context *ctx, nir_intrinsic_instr *instr)
+       emit_special(ctx, instr, 97);
+       break;
+ 
++   case nir_intrinsic_load_shared_base_ptr:
++      emit_shared_base_ptr(ctx, instr);
++      break;
++
+    case nir_intrinsic_barrier:
+       if (nir_intrinsic_execution_scope(instr) != SCOPE_NONE) {
+          schedule_barrier(ctx);
+@@ -2091,6 +2129,8 @@ midgard_tex_format(enum glsl_sampler_dim dim)
+    case GLSL_SAMPLER_DIM_MS:
+    case GLSL_SAMPLER_DIM_EXTERNAL:
+    case GLSL_SAMPLER_DIM_RECT:
++   case GLSL_SAMPLER_DIM_SUBPASS:
++   case GLSL_SAMPLER_DIM_SUBPASS_MS:
+       return 2;
+ 
+    case GLSL_SAMPLER_DIM_3D:
+@@ -2327,6 +2367,29 @@ emit_texop_native(compiler_context *ctx, nir_tex_instr *instr,
+       for (int i = 0; i < 4; ++i)
+          ins.swizzle[0][i] = COMPONENT_X;
+ 
++   const int tex_off = nir_tex_instr_src_index(instr, nir_tex_src_texture_offset);
++   const int samp_off = nir_tex_instr_need_sampler(instr)
++                           ? nir_tex_instr_src_index(instr, nir_tex_src_sampler_offset)
++                           : -1;
++   if (tex_off >= 0 || samp_off >= 0) {
++      ins.src[0] = make_compiler_temp_reg(ctx);
++      ins.src_types[0] = nir_type_uint32;
++      const int offs[2] = {tex_off, samp_off};
++      for (unsigned k = 0; k < 2; ++k) {
++         if (offs[k] < 0)
++            continue;
++         unsigned index = nir_src_index(ctx, &instr->src[offs[k]].src);
++         emit_explicit_constant(ctx, index);
++         midgard_instruction mov = v_mov(index, ins.src[0]);
++         mov.mask = 1 << k;
++         for (unsigned c = 0; c < MIR_VEC_COMPONENTS; ++c)
++            mov.swizzle[1][c] = COMPONENT_X;
++         emit_mir_instruction(ctx, &mov);
++      }
++      ins.texture.texture_register = tex_off >= 0;
++      ins.texture.sampler_register = samp_off >= 0;
++   }
++
+    for (unsigned i = 0; i < instr->num_srcs; ++i) {
+       int index = nir_src_index(ctx, &instr->src[i].src);
+       unsigned sz = nir_src_bit_size(instr->src[i].src);
+@@ -2375,6 +2438,11 @@ emit_texop_native(compiler_context *ctx, nir_tex_instr *instr,
+          /* Nothing to do, handled in set_tex_coord() */
+          break;
+ 
++      case nir_tex_src_texture_offset:
++      case nir_tex_src_sampler_offset:
++         /* Handled above, in src[0]. */
++         break;
++
+       default: {
+          fprintf(stderr, "Unknown texture source type: %d\n",
+                  instr->src[i].src_type);
+diff --git a/src/panfrost/compiler/midgard/midgard_nir_algebraic.py b/src/panfrost/compiler/midgard/midgard_nir_algebraic.py
+index a8d97db..34cd554 100644
+--- a/src/panfrost/compiler/midgard/midgard_nir_algebraic.py
++++ b/src/panfrost/compiler/midgard/midgard_nir_algebraic.py
+@@ -25,9 +25,24 @@ algebraic = [
+    (('unpack_64_2x32', a), ('vec2', ('u2u32', a), ('u2u32', ('ushr', a, 32)))),
+    (('unpack_64_2x32_split_x', a), ('u2u32', a)),
+    (('unpack_64_2x32_split_y', a), ('u2u32', ('ushr', a, 32))),
++   (('ffma', a, b, c), ('fadd', ('fmul', a, b), c)),
++   (('extract_u16', 'a@32', 0), ('iand', ('ushr', a, 0), 65535)),
++   (('insert_u16', 'a@32', 0), ('ishl', ('iand', a, 65535), 0)),
++   (('extract_u16', 'a@32', 1), ('iand', ('ushr', a, 16), 65535)),
++   (('insert_u16', 'a@32', 1), ('ishl', ('iand', a, 65535), 16)),
++   (('extract_u8', 'a@32', 0), ('iand', ('ushr', a, 0), 255)),
++   (('insert_u8', 'a@32', 0), ('ishl', ('iand', a, 255), 0)),
++   (('extract_u8', 'a@32', 1), ('iand', ('ushr', a, 8), 255)),
++   (('insert_u8', 'a@32', 1), ('ishl', ('iand', a, 255), 8)),
++   (('extract_u8', 'a@32', 2), ('iand', ('ushr', a, 16), 255)),
++   (('insert_u8', 'a@32', 2), ('ishl', ('iand', a, 255), 16)),
++   (('extract_u8', 'a@32', 3), ('iand', ('ushr', a, 24), 255)),
++   (('insert_u8', 'a@32', 3), ('ishl', ('iand', a, 255), 24)),
+ ]
+ 
+ algebraic_late = [
++    (('b2i64', a), ('u2u64', ('b2i32', a))),
++
+     # Likewise we want fsub lowered but not isub
+     (('fsub', a, b), ('fadd', a, ('fneg', b))),
+ 
+diff --git a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/midgard/midgard_ra.c
+index b2c2c88..8412007 100644
+--- a/src/panfrost/compiler/midgard/midgard_ra.c
++++ b/src/panfrost/compiler/midgard/midgard_ra.c
+@@ -1712,7 +1712,7 @@ mir_compute_interference(compiler_context *ctx, struct lcra_state *l)
+                if (!live[i])
+                   continue;
+ 
+-               for (unsigned j = 0; j < 4; j++) {
++               for (unsigned j = 0; j < 8; j++) {
+                   lcra_add_node_interference(l, ctx->temp_count + j, 0xFFFF, i,
+                                              live[i]);
+                }
+@@ -1805,7 +1805,7 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
+    if (!ctx->temp_count)
+       return NULL;
+ 
+-   struct lcra_state *l = lcra_alloc_equations(ctx->temp_count + 4, 5, legacy);
++   struct lcra_state *l = lcra_alloc_equations(ctx->temp_count + 8, 5, legacy);
+    unsigned node_r1 = ctx->temp_count + 1;
+ 
+    l->class_start[REG_CLASS_WORK] = 16 * 0;
+@@ -1863,6 +1863,17 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
+          }
+       }
+ 
++      if (ins->type == TAG_LOAD_STORE_4 && OP_IS_IMAGE(ins->op)) {
++         unsigned s = ins->src[1];
++         if (s < ctx->temp_count)
++            min_alignment[s] =
++               MAX2(ins->load_store.bitsize_toggle ? 3 : 2, min_alignment[s]);
++      }
++
++      if (ins->type == TAG_TEXTURE_4 && ins->src[0] < ctx->temp_count) {
++         min_alignment[ins->src[0]] = MAX2(3, min_alignment[ins->src[0]]);
++      }
++
+       /* Inspect sources */
+       mir_foreach_src(ins, s) {
+          unsigned node = ins->src[s];
+@@ -2006,7 +2017,7 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
+          l->solutions[ins->dest] = (16 * 1) + COMPONENT_W * 4;
+    }
+ 
+-   for (unsigned i = 0; i < 4; ++i) {
++   for (unsigned i = 0; i < 8; ++i) {
+       unsigned rn = ctx->temp_count + i;
+       l->solutions[rn] = 16 * i;
+       l->shape_class[rn] = R22_CLS_VEC4;
+@@ -2549,6 +2560,27 @@ install_registers_instr(compiler_context *ctx, struct lcra_state *l,
+          ins->swizzle[3][0] = offset.offset / 4;
+       }
+ 
++      if (ins->src[0] != ~0) {
++         struct phys_reg idx = index_to_reg(ctx, l, ins->src[0], src_shift[0]);
++         assert(!(idx.offset & 3));
++         const unsigned comp = idx.offset / 4;
++         assert(comp + 1 < 4);
++         for (unsigned k = 0; k < 2; ++k) {
++            midgard_tex_register_select sel = {
++               .full = 1,
++               .select = idx.reg & 1,
++               .component = comp + k,
++            };
++            uint8_t packed;
++            memcpy(&packed, &sel, sizeof(packed));
++            if (k == 0 && ins->texture.texture_register)
++               ins->texture.texture_handle = packed;
++            if (k == 1 && ins->texture.sampler_register)
++               ins->texture.sampler_handle = packed;
++         }
++         ins->src[0] = SSA_FIXED_REGISTER(idx.reg);
++      }
++
+       break;
+    }
+ 
+diff --git a/src/panfrost/compiler/midgard/midgard_schedule.c b/src/panfrost/compiler/midgard/midgard_schedule.c
+index a4ac53d..95ac96a 100644
+--- a/src/panfrost/compiler/midgard/midgard_schedule.c
++++ b/src/panfrost/compiler/midgard/midgard_schedule.c
+@@ -1200,7 +1200,13 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
+     * this will be in sadd, we boost this to prevent scheduling csel into
+     * smul */
+ 
+-   if (writeout && (branch->constants.u32[0] || ctx->inputs->is_blend)) {
++   bool multi_writeout = false;
++   for (unsigned rt = 0; rt < ARRAY_SIZE(ctx->writeout_branch); ++rt) {
++      for (unsigned smp = 0; smp < MIDGARD_MAX_SAMPLE_ITER; ++smp)
++         multi_writeout |= (rt || smp) && ctx->writeout_branch[rt][smp];
++   }
++
++   if (writeout && (branch->constants.u32[0] || ctx->inputs->is_blend || multi_writeout)) {
+       sadd = ralloc(ctx, midgard_instruction);
+       *sadd = v_mov(~0, make_compiler_temp(ctx));
+       sadd->unit = UNIT_SADD;
+diff --git a/src/panfrost/compiler/midgard/mir.c b/src/panfrost/compiler/midgard/mir.c
+index 0a36d18..4fe1c0f 100644
+--- a/src/panfrost/compiler/midgard/mir.c
++++ b/src/panfrost/compiler/midgard/mir.c
+@@ -314,6 +314,9 @@ mir_bytemask_of_read_components_index(const midgard_instruction *ins,
+    if (ins->compact_branch && ins->branch.conditional && (i == 0))
+       return 0xF;
+ 
++   if (ins->type == TAG_TEXTURE_4 && i == 0)
++      return 0xFF;
++
+    /* ALU ops act componentwise so we need to pay attention to
+     * their mask. Texture/ldst does not so we don't clamp source
+     * readmasks based on the writemask */
+diff --git a/src/panfrost/compiler/pan_nir_lower_framebuffer.c b/src/panfrost/compiler/pan_nir_lower_framebuffer.c
+index af4f8eb..1e70923 100644
+--- a/src/panfrost/compiler/pan_nir_lower_framebuffer.c
++++ b/src/panfrost/compiler/pan_nir_lower_framebuffer.c
+@@ -241,7 +241,10 @@ pan_pack_unorm_1010102(nir_builder *b, nir_def *v)
+       nir_f2u32(b, nir_fround_even(b, nir_fmul(b, nir_fsat(b, v), scale)));
+ 
+    nir_def *top8 = nir_ushr(b, s, nir_imm_ivec4(b, 0x2, 0x2, 0x2, 0x2));
+-   nir_def *top8_rgb = nir_pack_32_4x8(b, nir_u2u8(b, top8));
++   nir_def *top8_rgb =
++      nir_ior(b, nir_channel(b, top8, 0),
++              nir_ior(b, nir_ishl_imm(b, nir_channel(b, top8, 1), 8),
++                      nir_ishl_imm(b, nir_channel(b, top8, 2), 16)));
+ 
+    nir_def *bottom2 = nir_iand(b, s, nir_imm_ivec4(b, 0x3, 0x3, 0x3, 0x3));
+ 
+@@ -422,7 +425,7 @@ static nir_def *pan_pack(nir_builder *b,
+          nir_def *clamped = pan_fsat(b, unpacked, snorm);
+          nir_def *normed = nir_fmul_imm(b, clamped, multiplier);
+ 
+-         raw = nir_f2uN(b, normed, d.size);
++         raw = nir_f2uN(b, nir_fround_even(b, normed), d.size);
+       }
+ 
+       /* Pack the raw format */
+@@ -444,6 +447,7 @@ static nir_def *pan_pack(nir_builder *b,
+    case PIPE_FORMAT_A4R4_UNORM:
+    case PIPE_FORMAT_R4A4_UNORM:
+    case PIPE_FORMAT_A4B4G4R4_UNORM:
++   case PIPE_FORMAT_A4R4G4B4_UNORM:
+    case PIPE_FORMAT_R4G4B4A4_UNORM:
+       return pan_pack_unorm(b, unpacked, 4, 4, 4, 4);
+    case PIPE_FORMAT_B5G5R5A1_UNORM:
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 8c66853..db396fb 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -673,7 +673,10 @@ panvk_per_arch(get_physical_device_properties)(
+    float pointSizeRangeMax;
+ 
+    /* On v13+, point size handling changed entirely */
+-   if (PAN_ARCH >= 13) {
++   if (PAN_ARCH == 5) {
++      pointSizeRangeMin = 1.0;
++      pointSizeRangeMax = 1.0;
++   } else if (PAN_ARCH >= 13) {
+       pointSizeRangeMin = 1.0;
+       pointSizeRangeMax = 1024.0;
+    } else {
+@@ -874,9 +877,9 @@ panvk_per_arch(get_physical_device_properties)(
+       .maxCombinedClipAndCullDistances = 0,
+       .discreteQueuePriorities = 2,
+       .pointSizeRange = {pointSizeRangeMin, pointSizeRangeMax},
+-      .lineWidthRange = {0.0, 7.9921875},
+-      .pointSizeGranularity = (1.0 / 16.0),
+-      .lineWidthGranularity = (1.0 / 128.0),
++      .lineWidthRange = {PAN_ARCH == 5 ? 1.0 : 0.0, PAN_ARCH == 5 ? 1.0 : 7.9921875},
++      .pointSizeGranularity = PAN_ARCH == 5 ? 0.0 : (1.0 / 16.0),
++      .lineWidthGranularity = PAN_ARCH == 5 ? 0.0 : (1.0 / 128.0),
+       .strictLines = true,
+       .standardSampleLocations = true,
+       .optimalBufferCopyOffsetAlignment = 64,
+-- 
+2.43.0
+

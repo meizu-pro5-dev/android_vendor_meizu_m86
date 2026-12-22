@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Meizu PRO 5 Mainline Project <m86@meizu-pro5-dev.local>
+Date: Fri, 18 Dec 2026 10:00:00 +0000
+Subject: [PATCH] panfrost: enable AMD_gpu_shader_half_float on GLES 3.1 and lower FP16 derivatives
+
+Expose caps->fp16 (unless PAN_DBG_NOFP16) and GL_AMD_gpu_shader_half_float on
+OpenGL ES 2/3.1, and add midgard_nir_lower_fp16_derivatives to safely promote
+16-bit ddx/ddy fragment derivatives to 32-bit on Midgard before narrowing back.
+---
+diff --git a/src/gallium/drivers/panfrost/pan_screen.c b/src/gallium/drivers/panfrost/pan_screen.c
+index 10912b6..3495d8e 100644
+--- a/src/gallium/drivers/panfrost/pan_screen.c
++++ b/src/gallium/drivers/panfrost/pan_screen.c
+@@ -910,6 +910,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
+ 
+    caps->astc_decode_mode = dev->arch >= 9 && (dev->compressed_formats & (1 << 30));
+ 
++   caps->fp16 = !(dev->debug & PAN_DBG_NOFP16);
+    caps->min_line_width =
+    caps->min_line_width_aa =
+    caps->min_point_size =
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index ecfc6cd..b4c862c 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -13,7 +13,7 @@ EXT(AMD_conservative_depth                  , ARB_conservative_depth
+ EXT(AMD_depth_clamp_separate                , AMD_depth_clamp_separate               , GLL, GLC,  x ,  x , 2009)
+ EXT(AMD_draw_buffers_blend                  , ARB_draw_buffers_blend                 , GLL, GLC,  x ,  x , 2009)
+ EXT(AMD_framebuffer_multisample_advanced    , AMD_framebuffer_multisample_advanced   , GLL, GLC,  x , ES2, 2018)
+-EXT(AMD_gpu_shader_half_float               , AMD_gpu_shader_half_float              ,  40,  40,  x ,  x , 2016)
++EXT(AMD_gpu_shader_half_float               , AMD_gpu_shader_half_float              ,  40,  40,  x , ES2, 2016)
+ EXT(AMD_gpu_shader_int64                    , ARB_gpu_shader_int64                   ,  x , GLC,  x ,  x , 2015)
+ EXT(AMD_multi_draw_indirect                 , ARB_draw_indirect                      , GLL, GLC,  x ,  x , 2011)
+ EXT(AMD_performance_monitor                 , AMD_performance_monitor                , GLL, GLC,  x , ES2, 2007)
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+index ae4cd95..f188145 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.c
++++ b/src/panfrost/compiler/midgard/midgard_compile.c
+@@ -380,9 +380,55 @@ midgard_preprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+ }
+ 
++static bool
++midgard_lower_fp16_derivatives_instr(nir_builder *b,
++                                     nir_intrinsic_instr *intr,
++                                     UNUSED void *data)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_ddx:
++   case nir_intrinsic_ddy:
++   case nir_intrinsic_ddx_fine:
++   case nir_intrinsic_ddy_fine:
++   case nir_intrinsic_ddx_coarse:
++   case nir_intrinsic_ddy_coarse:
++      break;
++   default:
++      return false;
++   }
++
++   if (intr->def.bit_size != 16)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *src32 = nir_f2f32(b, intr->src[0].ssa);
++
++   nir_intrinsic_instr *new_intr =
++      nir_intrinsic_instr_create(b->shader, intr->intrinsic);
++   new_intr->num_components = intr->def.num_components;
++   new_intr->src[0] = nir_src_for_ssa(src32);
++   nir_def_init(&new_intr->instr, &new_intr->def,
++                intr->def.num_components, 32);
++   nir_builder_instr_insert(b, &new_intr->instr);
++
++   nir_def *res16 = nir_f2f16(b, &new_intr->def);
++   nir_def_replace(&intr->def, res16);
++   return true;
++}
++
++static bool
++midgard_nir_lower_fp16_derivatives(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir, midgard_lower_fp16_derivatives_instr,
++                                     nir_metadata_control_flow, NULL);
++}
++
+ void
+ midgard_postprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
+ {
++   if (nir->info.stage == MESA_SHADER_FRAGMENT)
++      NIR_PASS(_, nir, midgard_nir_lower_fp16_derivatives);
++
+    midgard_lower_texture_nir(nir, gpu_id);
+ 
+    if (nir->info.stage == MESA_SHADER_VERTEX) {

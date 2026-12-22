@@ -1,0 +1,1004 @@
+From 0434ea48c6b63b99f2a1f9f3c1f717c0fd671e86 Mon Sep 17 00:00:00 2001
+From: panvk-v5-port <panvk@local>
+Date: Mon, 21 Dec 2026 12:40:33 +0000
+Subject: [PATCH 13/15] panvk/v5: enable CRC transaction elimination, mutable
+ sRGB AFBC, smart barriers, and Midgard pressure opts
+
+---
+ .../compiler/midgard/midgard_compile.c        |  88 +++++++++++++
+ src/panfrost/compiler/midgard/midgard_ra.c    |   7 +-
+ .../compiler/midgard/midgard_schedule.c       |  21 ++-
+ src/panfrost/lib/pan_fb.c                     |  25 +++-
+ src/panfrost/lib/pan_fb.h                     |   9 ++
+ src/panfrost/vulkan/jm/panvk_cmd_buffer.h     |   2 +
+ src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c  |  84 ++++++++++--
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c    |  49 +++++--
+ src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c   |   3 +
+ src/panfrost/vulkan/panvk_cmd_draw.h          |  10 ++
+ src/panfrost/vulkan/panvk_image.c             | 120 ++++++++++++++++--
+ src/panfrost/vulkan/panvk_image.h             |  12 ++
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       |  76 +++++++++++
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c       |  23 ++++
+ 14 files changed, 497 insertions(+), 32 deletions(-)
+
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+index 04f7893..45e97ca 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.c
++++ b/src/panfrost/compiler/midgard/midgard_compile.c
+@@ -533,6 +533,84 @@ void midgard_lower_texture_nir(nir_shader *nir, unsigned gpu_id)
+ }
+ 
+ 
++static bool
++midgard_is_cmp_op(nir_op op)
++{
++   switch (op) {
++   case nir_op_ieq:
++   case nir_op_ine:
++   case nir_op_ilt:
++   case nir_op_ige:
++   case nir_op_ult:
++   case nir_op_uge:
++   case nir_op_feq:
++   case nir_op_fneu:
++   case nir_op_flt:
++   case nir_op_fge:
++   case nir_op_ieq32:
++   case nir_op_ine32:
++   case nir_op_ilt32:
++   case nir_op_ige32:
++   case nir_op_ult32:
++   case nir_op_uge32:
++   case nir_op_feq32:
++   case nir_op_fneu32:
++   case nir_op_flt32:
++   case nir_op_fge32:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++midgard_split_multiblock_cmp_instr(nir_builder *b, nir_instr *instr,
++                                   UNUSED void *data)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   unsigned comps = alu->def.num_components;
++   if (comps <= 1 || !midgard_is_cmp_op(alu->op))
++      return false;
++   if (nir_op_infos[alu->op].num_inputs != 2)
++      return false;
++
++   bool cross_block = false;
++   nir_foreach_use_including_if(src, &alu->def) {
++      if (nir_src_is_if(src)) {
++         cross_block = true;
++         break;
++      }
++      if (nir_src_parent_instr(src)->block != instr->block) {
++         cross_block = true;
++         break;
++      }
++   }
++   if (!cross_block)
++      return false;
++
++   b->cursor = nir_before_instr(instr);
++   nir_def *scalars[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned c = 0; c < comps; c++) {
++      nir_def *s0 = nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[c]);
++      nir_def *s1 = nir_channel(b, alu->src[1].src.ssa, alu->src[1].swizzle[c]);
++      scalars[c] = nir_build_alu2(b, alu->op, s0, s1);
++      nir_def_as_alu(scalars[c])->fp_math_ctrl = alu->fp_math_ctrl;
++   }
++   nir_def *vec = nir_vec(b, scalars, comps);
++   nir_def_replace(&alu->def, vec);
++   return true;
++}
++
++static bool
++midgard_nir_split_multiblock_comparisons(nir_shader *nir)
++{
++   return nir_shader_instructions_pass(nir, midgard_split_multiblock_cmp_instr,
++                                       nir_metadata_control_flow, NULL);
++}
++
+ static void
+ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_accum)
+ {
+@@ -618,6 +696,16 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_ac
+       NIR_PASS(progress, nir, nir_opt_copy_prop);
+    } while (progress);
+ 
++   /* Split vectorized comparisons used across multiple basic blocks (e.g.
++    * Skia blend-mode switch chains) so nir_opt_sink can push each scalar
++    * comparison and its UBO load directly into the consuming branch block,
++    * freeing a full vec4 live across dozens of blocks and enabling branch
++    * condition fusion. 100% lossless bit-identical semantics. */
++   if (midgard_nir_split_multiblock_comparisons(nir)) {
++      NIR_PASS(_, nir, nir_opt_copy_prop);
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
++
+    /* Backend scheduler is purely local, so do some global optimizations
+     * to reduce register pressure. */
+    nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
+diff --git a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/midgard/midgard_ra.c
+index 8f927c7..7f38568 100644
+--- a/src/panfrost/compiler/midgard/midgard_ra.c
++++ b/src/panfrost/compiler/midgard/midgard_ra.c
+@@ -3227,12 +3227,15 @@ mir_ra(compiler_context *ctx)
+             max_remats = 3;
+          } else if (cur_wr >= 9 && cur_wr <= 12) {
+             target_wr = 8;
+-            max_remats = 6;
++            max_remats = (shader_qw >= 1000) ? 10 : 6;
+          }
+       }
+ 
+       if (target_wr) {
+-         unsigned max_added = MIN2(10u, shader_qw / 20u + 2u);
++         unsigned max_added =
++            (target_wr == 8 && shader_qw >= 1000)
++               ? 18u
++               : MIN2(10u, shader_qw / 20u + 2u);
+ 
+          /* Dry-run oracle: temporarily disable top peak LD_UBO candidates in dry
+           * (no MIR mutation!) to verify target_wr is actually reachable! */
+diff --git a/src/panfrost/compiler/midgard/midgard_schedule.c b/src/panfrost/compiler/midgard/midgard_schedule.c
+index 95ac96a..2a3e8fb 100644
+--- a/src/panfrost/compiler/midgard/midgard_schedule.c
++++ b/src/panfrost/compiler/midgard/midgard_schedule.c
+@@ -375,6 +375,10 @@ struct midgard_predicate {
+     * allows non-move instructions to get priority on each unit */
+    unsigned move_mode;
+ 
++   /* True when filling an already-open ALU bundle; permits reaching further
++    * back in the worklist strictly for non-pressure-increasing ops. */
++   bool filling_open_alu_bundle;
++
+    /* For load/store: how many pipeline registers are in use? The two
+     * scheduled instructions cannot use more than the 256-bits of pipeline
+     * space available or RA will fail (as it would run out of pipeline
+@@ -689,8 +693,13 @@ mir_choose_instruction(midgard_instruction **instructions, uint16_t *liveness,
+    }
+ 
+    BITSET_FOREACH_SET(i, worklist, count) {
+-      if ((max_active - i) >= max_distance)
+-         continue;
++      unsigned dist = max_active - i;
++      if (dist >= max_distance) {
++         if (!predicate->filling_open_alu_bundle || dist >= 96 ||
++             instructions[i]->type != TAG_ALU_4 ||
++             mir_live_effect(liveness, instructions[i], false) > 0)
++            continue;
++      }
+ 
+       if (tag != ~0 && instructions[i]->type != tag)
+          continue;
+@@ -1266,14 +1275,17 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
+       mir_schedule_zs_write(ctx, &predicate, instructions, liveness, worklist,
+                             len, branch, &smul, &vadd, &vlut, true);
+ 
++   predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
+    mir_choose_alu(&smul, instructions, liveness, worklist, len, &predicate,
+                   UNIT_SMUL);
+ 
+    for (unsigned mode = 1; mode < 3; ++mode) {
++      predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
+       predicate.move_mode = mode;
+       predicate.no_mask = writeout ? (1 << 3) : 0;
+       mir_choose_alu(&vlut, instructions, liveness, worklist, len, &predicate,
+                      UNIT_VLUT);
++      predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
+       predicate.no_mask = 0;
+       mir_choose_alu(&vadd, instructions, liveness, worklist, len, &predicate,
+                      UNIT_VADD);
+@@ -1282,6 +1294,7 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
+    /* Reset */
+    predicate.move_mode = 0;
+    predicate.exclude = ~0;
++   predicate.filling_open_alu_bundle = false;
+ 
+    mir_update_worklist(worklist, len, instructions, vlut);
+    mir_update_worklist(worklist, len, instructions, vadd);
+@@ -1304,8 +1317,10 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
+    }
+ 
+    /* Stage 2, let's schedule sadd before vmul for writeout */
++   predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
+    mir_choose_alu(&sadd, instructions, liveness, worklist, len, &predicate,
+                   UNIT_SADD);
++   predicate.filling_open_alu_bundle = false;
+ 
+    /* Check if writeout reads its own register */
+ 
+@@ -1375,8 +1390,10 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
+       }
+    }
+ 
++   predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
+    mir_choose_alu(&vmul, instructions, liveness, worklist, len, &predicate,
+                   UNIT_VMUL);
++   predicate.filling_open_alu_bundle = false;
+ 
+    mir_update_worklist(worklist, len, instructions, vmul);
+    mir_update_worklist(worklist, len, instructions, sadd);
+diff --git a/src/panfrost/lib/pan_fb.c b/src/panfrost/lib/pan_fb.c
+index 821b87c..b552c0f 100644
+--- a/src/panfrost/lib/pan_fb.c
++++ b/src/panfrost/lib/pan_fb.c
+@@ -486,6 +486,14 @@ pan_fb_get_clean_tile(const struct pan_fb_desc_info *info)
+       }
+    }
+ 
++#if PAN_ARCH <= 5
++   if (info->v5_crc.present && info->v5_crc.write_enable &&
++       !info->v5_crc.read_enable &&
++       (!load || load->rts[0].in_bounds_load == PAN_FB_LOAD_NONE)) {
++      ct.rts |= BITFIELD_BIT(0);
++   }
++#endif
++
+    if (fb->s_format != PIPE_FORMAT_NONE) {
+       ct.s = s_always_load || s_always_store;
+ 
+@@ -532,7 +540,13 @@ emit_zs_crc_desc(const struct pan_fb_desc_info *info,
+ #endif
+       }
+ 
+-      /* TODO CRC */
++#if PAN_ARCH <= 5
++      if (info->v5_crc.base &&
++          (info->v5_crc.read_enable || info->v5_crc.write_enable)) {
++         cfg.crc.base = info->v5_crc.base;
++         cfg.crc.row_stride = info->v5_crc.row_stride_B;
++      }
++#endif
+    }
+ 
+    if (store && store->zs.store) {
+@@ -677,7 +691,8 @@ GENX(pan_emit_fb_desc)(const struct pan_fb_desc_info *info, void *out)
+    const struct pan_fb_store *store = info->store;
+    const struct pan_fb_clean_tile ct = pan_fb_get_clean_tile(info);
+ 
+-   const bool has_zs_crc_ext = pan_fb_has_zs(fb);
++   const bool has_v5_crc = (PAN_ARCH <= 5) && info->v5_crc.present;
++   const bool has_zs_crc_ext = pan_fb_has_zs(fb) || has_v5_crc;
+ 
+    struct mali_framebuffer_packed fbd = {};
+ 
+@@ -777,6 +792,12 @@ GENX(pan_emit_fb_desc)(const struct pan_fb_desc_info *info, void *out)
+       }
+ 
+       cfg.has_zs_crc_extension = has_zs_crc_ext;
++#if PAN_ARCH <= 5
++      cfg.crc_read_enable =
++         has_v5_crc && info->v5_crc.base && info->v5_crc.read_enable;
++      cfg.crc_write_enable =
++         has_v5_crc && info->v5_crc.base && info->v5_crc.write_enable;
++#endif
+ 
+ #if PAN_ARCH >= 6
+       cfg.tiler = PAN_ARCH >= 9 ? info->tiler_ctx->valhall.desc
+diff --git a/src/panfrost/lib/pan_fb.h b/src/panfrost/lib/pan_fb.h
+index c4635f3..86c8d26 100644
+--- a/src/panfrost/lib/pan_fb.h
++++ b/src/panfrost/lib/pan_fb.h
+@@ -474,6 +474,15 @@ struct pan_fb_desc_info {
+ 
+    const struct pan_tls_info *tls;
+    const struct pan_tiler_context *tiler_ctx;
++
++   /* Midgard v5 out-of-band Transaction Elimination (16x16 tile CRC64). */
++   struct {
++      uint64_t base;
++      uint32_t row_stride_B;
++      bool present;
++      bool read_enable;
++      bool write_enable;
++   } v5_crc;
+ };
+ 
+ #ifdef PAN_ARCH
+diff --git a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+index f6cce08..5e7069d 100644
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -97,6 +97,8 @@ struct panvk_cmd_buffer {
+    uint64_t v5_meta_bo_bits[64];
+    uint32_t v5_meta_depth;
+    bool v5_one_time_submit;
++   bool v5_submitted;
++   struct util_dynarray v5_crc_primed;
+    const struct panvk_batch *v5_last_gfx_batch;
+    uint32_t v5_last_gfx_set_mask;
+    const struct panvk_batch *v5_last_cs_batch;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index 2d73088..0da442a 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -159,6 +159,28 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+          .tls = &batch->tlsinfo,
+          .tiler_ctx = &batch->tiler.ctx,
+       };
++#if PAN_ARCH == 5
++      if (render->fb.v5_crc_active && render->fb.v5_crc_state) {
++         fbd_info.v5_crc.present = true;
++         if (render->fb.needs_load && render->fb.needs_store &&
++             render->fb.layout.tile_size_px == 256) {
++            fbd_info.v5_crc.base = render->fb.v5_crc_base;
++            fbd_info.v5_crc.row_stride_B = render->fb.v5_crc_stride_B;
++            fbd_info.v5_crc.read_enable = render->fb.v5_crc_state->valid;
++            fbd_info.v5_crc.write_enable = true;
++            if (!render->fb.v5_crc_state->valid) {
++               p_atomic_inc(&render->fb.v5_crc_state->refcnt);
++               util_dynarray_append(&cmdbuf->v5_crc_primed,
++                                    render->fb.v5_crc_state);
++            }
++            render->fb.v5_crc_state->valid = true;
++         } else {
++            /* Mid-pass spill: keep extension slot present for descriptor
++             * size/tag agreement, but invalidate CRC until a complete pass. */
++            render->fb.v5_crc_state->valid = false;
++         }
++      }
++#endif
+ 
+       struct pan_fb_frame_shaders fs;
+       VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
+@@ -217,7 +239,11 @@ panvk_per_arch(cmd_alloc_fb_desc)(struct panvk_cmd_buffer *cmdbuf)
+ 
+    struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+    const struct pan_fb_layout *fb = &render->fb.layout;
+-   bool has_zs_ext = pan_fb_has_zs(fb);
++   bool has_zs_ext = pan_fb_has_zs(fb)
++#if PAN_ARCH == 5
++                     || render->fb.v5_crc_active
++#endif
++      ;
+    batch->fb.layer_count = render->layer_count;
+    unsigned fbd_size = pan_size(FRAMEBUFFER);
+ 
+@@ -253,7 +279,9 @@ panvk_per_arch(cmd_alloc_tls_desc)(struct panvk_cmd_buffer *cmdbuf, bool gfx)
+          return result;
+       struct mali_framebuffer_pointer_packed tag;
+       pan_pack(&tag, FRAMEBUFFER_POINTER, cfg) {
+-         cfg.zs_crc_extension_present = pan_fb_has_zs(&cmdbuf->state.gfx.render.fb.layout);
++         cfg.zs_crc_extension_present =
++            pan_fb_has_zs(&cmdbuf->state.gfx.render.fb.layout) ||
++            cmdbuf->state.gfx.render.fb.v5_crc_active;
+          cfg.render_target_count = MAX2(cmdbuf->state.gfx.render.fb.layout.rt_count, 1);
+       }
+       batch->tls.cpu = batch->fb.desc.cpu;
+@@ -436,19 +464,38 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
+    return vk_command_buffer_end(&cmdbuf->vk);
+ }
+ 
++static inline bool
++panvk_jm_batch_is_empty(const struct panvk_batch *batch)
++{
++   return !batch->vtc_jc.first_job && !batch->vtc_jc.first_tiler &&
++          !batch->frag_jc.first_job && !batch->fb.desc.gpu &&
++          util_dynarray_num_elements(&batch->jobs, void *) == 0 &&
++          util_dynarray_num_elements(&batch->event_ops,
++                                     struct panvk_cmd_event_op) == 0;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
+                                     const VkDependencyInfo *pDependencyInfo)
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+ 
+-   /* Caches are flushed/invalidated at batch boundaries for now, nothing to do
+-    * for memory barriers assuming we implement barriers with the creation of a
+-    * new batch.
+-    * FIXME: We can probably do better with a CacheFlush job that has the
+-    * barrier flag set to true.
+-    */
+-   if (cmdbuf->cur_batch) {
++   /* Avoid closing/re-opening empty batches or splitting for pure
++    * TOP_OF_PIPE / HOST barriers with no GPU producer stage. */
++   VkPipelineStageFlags2 src_stages = 0;
++   for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++)
++      src_stages |= pDependencyInfo->pMemoryBarriers[i].srcStageMask;
++   for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++)
++      src_stages |= pDependencyInfo->pBufferMemoryBarriers[i].srcStageMask;
++   for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++)
++      src_stages |= pDependencyInfo->pImageMemoryBarriers[i].srcStageMask;
++   bool has_gpu_src =
++      (src_stages & ~(VK_PIPELINE_STAGE_2_NONE |
++                      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
++                      VK_PIPELINE_STAGE_2_HOST_BIT)) != 0;
++
++   if (cmdbuf->cur_batch && !panvk_jm_batch_is_empty(cmdbuf->cur_batch) &&
++       has_gpu_src) {
+       panvk_per_arch(cmd_close_batch)(cmdbuf);
+       panvk_per_arch(cmd_open_batch)(cmdbuf);
+    }
+@@ -563,7 +610,16 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
+    memset(cmdbuf->v5_pending_bo_bits, 0, sizeof(cmdbuf->v5_pending_bo_bits));
+    memset(cmdbuf->v5_meta_bo_bits, 0, sizeof(cmdbuf->v5_meta_bo_bits));
+    cmdbuf->v5_meta_depth = 0;
++   util_dynarray_foreach(&cmdbuf->v5_crc_primed,
++                         struct panvk_v5_crc_state *, st) {
++      if (!cmdbuf->v5_submitted)
++         (*st)->valid = false;
++      if (p_atomic_dec_zero(&(*st)->refcnt))
++         free(*st);
++   }
++   util_dynarray_clear(&cmdbuf->v5_crc_primed);
+    cmdbuf->v5_one_time_submit = false;
++   cmdbuf->v5_submitted = false;
+    cmdbuf->v5_last_gfx_batch = NULL;
+    cmdbuf->v5_last_gfx_set_mask = 0;
+    cmdbuf->v5_last_cs_batch = NULL;
+@@ -601,6 +657,14 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
+ #endif
+ 
+ #if PAN_ARCH == 5
++   util_dynarray_foreach(&cmdbuf->v5_crc_primed,
++                         struct panvk_v5_crc_state *, st) {
++      if (!cmdbuf->v5_submitted)
++         (*st)->valid = false;
++      if (p_atomic_dec_zero(&(*st)->refcnt))
++         free(*st);
++   }
++   util_dynarray_fini(&cmdbuf->v5_crc_primed);
+    util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, bo)
+       pan_kmod_bo_put(*bo);
+    util_dynarray_fini(&cmdbuf->v5_bos);
+@@ -679,6 +743,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
+    list_inithead(&cmdbuf->batches);
+ #if PAN_ARCH == 5
+    util_dynarray_init(&cmdbuf->v5_bos, NULL);
++   util_dynarray_init(&cmdbuf->v5_crc_primed, NULL);
+ #endif
+    *cmdbuf_out = &cmdbuf->vk;
+    return VK_SUCCESS;
+@@ -700,6 +765,7 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
+ #if PAN_ARCH == 5
+    cmdbuf->v5_one_time_submit =
+       (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0;
++   cmdbuf->v5_submitted = false;
+ #endif
+ 
+    return VK_SUCCESS;
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 36842c9..3a35a49 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -291,6 +291,18 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+       msaa = false;
+    }
+ 
++   const size_t rsd_size =
++      pan_size(RENDERER_STATE) + bd_count * pan_size(BLEND);
++#if PAN_ARCH == 5
++   STATIC_ASSERT(pan_size(RENDERER_STATE) + MAX_RTS * pan_size(BLEND) <=
++                 sizeof(cmdbuf->state.gfx.fs.v5_last_rsd_bytes));
++   alignas(64) uint8_t local_rsd[pan_size(RENDERER_STATE) + MAX_RTS * pan_size(BLEND)];
++   memset(local_rsd, 0, rsd_size);
++   struct mali_renderer_state_packed *rsd =
++      (struct mali_renderer_state_packed *)local_rsd;
++   struct mali_blend_packed *bds =
++      (struct mali_blend_packed *)(local_rsd + pan_size(RENDERER_STATE));
++#else
+    struct pan_ptr ptr = panvk_cmd_alloc_desc_aggregate(
+       cmdbuf, PAN_DESC(RENDERER_STATE), PAN_DESC_ARRAY(bd_count, BLEND));
+    if (!ptr.gpu)
+@@ -298,6 +310,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+ 
+    struct mali_renderer_state_packed *rsd = ptr.cpu;
+    struct mali_blend_packed *bds = ptr.cpu + pan_size(RENDERER_STATE);
++#endif
+    struct panvk_blend_info *binfo = &cmdbuf->state.gfx.cb.info;
+ 
+    uint64_t fs_code = panvk_shader_variant_get_dev_addr(fs);
+@@ -440,6 +453,21 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+       }
+    }
+ 
++#if PAN_ARCH == 5
++   if (cmdbuf->state.gfx.fs.rsd != 0 &&
++       rsd_size == cmdbuf->state.gfx.fs.v5_last_rsd_size &&
++       memcmp(local_rsd, cmdbuf->state.gfx.fs.v5_last_rsd_bytes, rsd_size) == 0) {
++      draw->fs.rsd = cmdbuf->state.gfx.fs.rsd;
++      return VK_SUCCESS;
++   }
++   struct pan_ptr ptr = panvk_cmd_alloc_desc_aggregate(
++      cmdbuf, PAN_DESC(RENDERER_STATE), PAN_DESC_ARRAY(bd_count, BLEND));
++   if (!ptr.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   memcpy(ptr.cpu, local_rsd, rsd_size);
++   memcpy(cmdbuf->state.gfx.fs.v5_last_rsd_bytes, local_rsd, rsd_size);
++   cmdbuf->state.gfx.fs.v5_last_rsd_size = rsd_size;
++#endif
+    cmdbuf->state.gfx.fs.rsd = ptr.gpu;
+    draw->fs.rsd = cmdbuf->state.gfx.fs.rsd;
+    return VK_SUCCESS;
+@@ -1275,32 +1303,35 @@ panvk_draw_prepare_tiler_job(struct panvk_cmd_buffer *cmdbuf,
+    draw->jobs.frag_copy_desc = ptr;
+ #endif
+ 
+-   ptr = panvk_cmd_alloc_desc(cmdbuf, TILER_JOB);
+-   util_dynarray_append(&batch->jobs, ptr.cpu);
+-   draw->jobs.tiler = ptr;
++   struct mali_tiler_job_packed local_job = {0};
+ 
+-   memcpy(pan_section_ptr(ptr.cpu, TILER_JOB, INVOCATION), &draw->invocation,
++   memcpy(pan_section_ptr(&local_job, TILER_JOB, INVOCATION), &draw->invocation,
+           pan_size(INVOCATION));
+ 
+    panvk_emit_tiler_primitive(cmdbuf, draw,
+-                              pan_section_ptr(ptr.cpu, TILER_JOB, PRIMITIVE));
++                              pan_section_ptr(&local_job, TILER_JOB, PRIMITIVE));
+ 
+    panvk_emit_tiler_primitive_size(
+-      cmdbuf, draw, pan_section_ptr(ptr.cpu, TILER_JOB, PRIMITIVE_SIZE));
++      cmdbuf, draw, pan_section_ptr(&local_job, TILER_JOB, PRIMITIVE_SIZE));
+ 
+    panvk_emit_tiler_dcd(cmdbuf, draw,
+-                        pan_section_ptr(ptr.cpu, TILER_JOB, DRAW));
++                        pan_section_ptr(&local_job, TILER_JOB, DRAW));
+ 
+ #if PAN_ARCH >= 6
+-   pan_section_pack(ptr.cpu, TILER_JOB, TILER, cfg) {
++   pan_section_pack(&local_job, TILER_JOB, TILER, cfg) {
+       cfg.address = PAN_ARCH >= 9 ? draw->tiler_ctx->valhall.desc
+                                   : draw->tiler_ctx->bifrost.desc;
+    }
+ 
+-   pan_section_pack(ptr.cpu, TILER_JOB, PADDING, padding)
++   pan_section_pack(&local_job, TILER_JOB, PADDING, padding)
+       ;
+ #endif
+ 
++   ptr = panvk_cmd_alloc_desc(cmdbuf, TILER_JOB);
++   memcpy(ptr.cpu, &local_job, sizeof(local_job));
++   util_dynarray_append(&batch->jobs, ptr.cpu);
++   draw->jobs.tiler = ptr;
++
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index 6fd8b08..7a036a9 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -259,6 +259,9 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
+    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
+       struct panvk_cmd_buffer *cmdbuf =
+          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
++#if PAN_ARCH == 5
++      cmdbuf->v5_submitted = true;
++#endif
+ 
+       unsigned base_cap = panvk_pool_num_bos(&cmdbuf->desc_pool) +
+                           panvk_pool_num_bos(&cmdbuf->varying_pool) +
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index 991b6c0..e3a0451 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -90,6 +90,12 @@ struct panvk_rendering_state {
+       struct pan_kmod_bo *bos[(MAX_RTS * PANVK_MAX_PLANES) + MAX_RTS + 4];
+       bool needs_load;
+       bool needs_store;
++#endif
++#if PAN_ARCH == 5
++      struct panvk_v5_crc_state *v5_crc_state;
++      uint64_t v5_crc_base;
++      uint32_t v5_crc_stride_B;
++      bool v5_crc_active;
+ #endif
+    } fb;
+ 
+@@ -163,6 +169,10 @@ struct panvk_cmd_graphics_state {
+       bool required;
+ #if PAN_ARCH < 9
+       uint64_t rsd;
++#endif
++#if PAN_ARCH == 5
++      uint8_t v5_last_rsd_bytes[512];
++      uint16_t v5_last_rsd_size;
+ #endif
+    } fs;
+ 
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index a1a54e9..5102b19 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -200,10 +200,48 @@ select_plane_pfmt(struct panvk_image *image, uint64_t mod, unsigned plane)
+    return vk_format_to_pipe_format(plane_format);
+ }
+ 
++static bool
++panvk_v5_mutable_afbc_compatible(VkFormat img_fmt,
++                                 const VkImageCreateInfo *create_info)
++{
++   if (!create_info)
++      return false;
++
++   const VkImageFormatListCreateInfo *fmt_list =
++      vk_find_struct_const(create_info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
++   if (!fmt_list || fmt_list->viewFormatCount == 0)
++      return false;
++
++   enum pipe_format base_linear =
++      util_format_linear(vk_format_to_pipe_format(img_fmt));
++   if (base_linear == PIPE_FORMAT_NONE)
++      return false;
++
++   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
++      enum pipe_format view_linear =
++         util_format_linear(vk_format_to_pipe_format(fmt_list->pViewFormats[i]));
++      if (view_linear != base_linear)
++         return false;
++   }
++
++   return true;
++}
++
++static bool
++panvk_v5_crc_enabled(void)
++{
++   static int cached = -1;
++   if (cached < 0) {
++      const char *env = getenv("PANVK_V5_NOCRC");
++      cached = (env && env[0] == '1') ? 0 : 1;
++   }
++   return cached != 0;
++}
++
+ static bool
+ panvk_image_can_use_mod(struct panvk_image *image,
+                         const struct pan_image_usage *iusage, uint64_t mod,
+-                        bool optimal_only)
++                        bool optimal_only, bool mutable_afbc_ok)
+ {
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(image->vk.base.device->physical);
+@@ -244,9 +282,11 @@ panvk_image_can_use_mod(struct panvk_image *image,
+           (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+          return false;
+ 
+-      /* Can't do AFBC on v7- if mutable format is requested. */
++      /* Can't do AFBC on v7- if mutable format is requested, except on v5
++       * when VkImageFormatListCreateInfo strictly restricts views to UNORM/sRGB
++       * pairs of the same canonical format. */
+       if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+-          arch <= 7)
++          arch <= 7 && !(arch == 5 && mutable_afbc_ok))
+          return false;
+ 
+       /* Disable AFBC on YUV-planar for now. */
+@@ -342,7 +382,7 @@ panvk_image_get_explicit_mod(
+    assert(image->vk.samples == 1);
+    assert(image->vk.array_layers == 1);
+    assert(image->vk.image_type != VK_IMAGE_TYPE_3D);
+-   assert(panvk_image_can_use_mod(image, iusage, mod, false));
++   assert(panvk_image_can_use_mod(image, iusage, mod, false, false));
+ 
+    return mod;
+ }
+@@ -350,14 +390,15 @@ panvk_image_get_explicit_mod(
+ static uint64_t
+ panvk_image_get_mod_from_list(struct panvk_image *image,
+                               const struct pan_image_usage *iusage,
+-                              const uint64_t *mods, uint32_t mod_count)
++                              const uint64_t *mods, uint32_t mod_count,
++                              bool mutable_afbc_ok)
+ {
+    PAN_SUPPORTED_MODIFIERS(supported_mods);
+ 
+    for (unsigned pass = 0; pass < 2; pass++) {
+       for (unsigned i = 0; i < ARRAY_SIZE(supported_mods); ++i) {
+          if (!panvk_image_can_use_mod(image, iusage, supported_mods[i],
+-                                      pass == 0))
++                                      pass == 0, mutable_afbc_ok))
+             continue;
+ 
+          if (!mod_count ||
+@@ -376,6 +417,12 @@ static uint64_t
+ panvk_image_get_mod(struct panvk_image *image,
+                     const VkImageCreateInfo *pCreateInfo)
+ {
++   struct panvk_physical_device *phys_dev =
++      to_panvk_physical_device(image->vk.base.device->physical);
++   unsigned arch = pan_arch(phys_dev->kmod.dev->props.gpu_id);
++   bool mutable_afbc_ok =
++      (arch == 5) &&
++      panvk_v5_mutable_afbc_compatible(image->vk.format, pCreateInfo);
+    struct pan_image_usage iusage = get_iusage(image, pCreateInfo);
+ 
+    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+@@ -393,7 +440,7 @@ panvk_image_get_mod(struct panvk_image *image,
+       if (mod_list)
+          return panvk_image_get_mod_from_list(image, &iusage,
+                    mod_list->pDrmFormatModifiers,
+-                   mod_list->drmFormatModifierCount);
++                   mod_list->drmFormatModifierCount, mutable_afbc_ok);
+ 
+       assert(!"Missing modifier info");
+    }
+@@ -403,7 +450,8 @@ panvk_image_get_mod(struct panvk_image *image,
+       return DRM_FORMAT_MOD_LINEAR;
+ 
+    /* Without external dependencies, pick the best modifier that supports the image. */
+-   return panvk_image_get_mod_from_list(image, &iusage, NULL, 0);
++   return panvk_image_get_mod_from_list(image, &iusage, NULL, 0,
++                                        mutable_afbc_ok);
+ }
+ 
+ static bool
+@@ -750,6 +798,50 @@ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
+       }
+    }
+ 
++   if (pan_arch(phys_dev->kmod.dev->props.gpu_id) == 5 &&
++       panvk_v5_crc_enabled() &&
++       image->vk.image_type == VK_IMAGE_TYPE_2D &&
++       image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
++       image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
++       image->plane_count == 1 &&
++       (image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
++       !(image->vk.usage & (VK_IMAGE_USAGE_STORAGE_BIT |
++                            VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)) &&
++       vk_format_is_color(image->vk.format) &&
++       vk_format_get_blocksize(image->vk.format) <= 4 &&
++       image->vk.extent.width >= 64 && image->vk.extent.height >= 64) {
++      bool is_internal = image->vk.external_handle_types == 0 &&
++                         image->vk.tiling == VK_IMAGE_TILING_OPTIMAL;
++      bool is_wsi =
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++         vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID) != NULL ||
++#endif
++         vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) != NULL;
++      if (is_internal || is_wsi) {
++         uint32_t tile_x = 2 * DIV_ROUND_UP(image->vk.extent.width, 32);
++         uint32_t tile_y = 2 * DIV_ROUND_UP(image->vk.extent.height, 32);
++         uint32_t stride = tile_x * 8;
++         uint32_t crc_size = stride * tile_y;
++         struct panvk_v5_crc_state *st = calloc(1, sizeof(*st));
++         if (st) {
++            struct panvk_priv_mem mem = panvk_pool_alloc_mem(
++               &dev->mempools.rw,
++               (struct panvk_pool_alloc_info){ .size = crc_size,
++                                               .alignment = 64 });
++            if (panvk_priv_mem_bo(mem)) {
++               st->refcnt = 1;
++               st->valid = false;
++               st->disabled = false;
++               image->v5_crc_mem = mem;
++               image->v5_crc_stride_B = stride;
++               image->v5_crc_state = st;
++            } else {
++               free(st);
++            }
++         }
++      }
++   }
++
+    if (pCreateInfo->flags &
+        VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)
+       create_ms_images(dev, image, pCreateInfo, pAllocator);
+@@ -802,6 +894,16 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
+                     va_range);
+    }
+ 
++   if (image->v5_crc_state) {
++      image->v5_crc_state->valid = false;
++      image->v5_crc_state->disabled = true;
++      if (p_atomic_dec_zero(&image->v5_crc_state->refcnt))
++         free(image->v5_crc_state);
++      image->v5_crc_state = NULL;
++   }
++   if (panvk_priv_mem_bo(image->v5_crc_mem))
++      panvk_pool_free_mem(&image->v5_crc_mem);
++
+    vk_image_destroy(&device->vk, pAllocator, &image->vk);
+ }
+ 
+@@ -1292,6 +1394,8 @@ panvk_image_bind(struct panvk_device *dev,
+    }
+ 
+    image->v5_afbc_initialized = false;
++   if (image->v5_crc_state)
++      image->v5_crc_state->valid = false;
+    if (drm_is_afbc(image->vk.drm_format_mod) && image->plane_count == 1 &&
+        mem->addr.host) {
+       uint64_t hdr_sz =
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index 8ffd2ed..a3f5754 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -12,6 +12,7 @@
+ #include "vk_image.h"
+ 
+ #include "pan_image.h"
++#include "panvk_mempool.h"
+ 
+ #define PANVK_MAX_PLANES 3
+ 
+@@ -47,6 +48,17 @@ struct panvk_image {
+    /* Midgard v5 lacks hardware CHECK_PAYLOAD_RANGE for AFBC textures; track
+     * whether superblock headers have been zero-initialized or overwritten. */
+    bool v5_afbc_initialized;
++
++   /* Midgard v5 out-of-band 16x16 tile CRC buffer for Transaction Elimination. */
++   struct panvk_priv_mem v5_crc_mem;
++   uint32_t v5_crc_stride_B;
++   struct panvk_v5_crc_state *v5_crc_state;
++};
++
++struct panvk_v5_crc_state {
++   int32_t refcnt;
++   bool valid;
++   bool disabled;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image, vk.base, VkImage,
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 88b5081..1d340d3 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -695,6 +695,82 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
+    GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.store);
+    GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.spill.store);
+ 
++#if PAN_ARCH == 5
++   {
++      bool can_crc = cmdbuf->v5_one_time_submit &&
++                     cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++                     !cmdbuf->state.gfx.vk_meta &&
++                     pRenderingInfo->colorAttachmentCount == 1 &&
++                     render->layer_count == 1 && render->view_mask == 0 &&
++                     render->fb.nr_samples == 1 &&
++                     pan_fb_is_fully_covered(&render->fb.layout);
++      struct panvk_image *crc_img = NULL;
++      if (can_crc) {
++         const VkRenderingAttachmentInfo *att0 =
++            &pRenderingInfo->pColorAttachments[0];
++         if (att0->imageView != VK_NULL_HANDLE &&
++             att0->storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
++             att0->resolveMode == VK_RESOLVE_MODE_NONE) {
++            VK_FROM_HANDLE(panvk_image_view, iview0, att0->imageView);
++            struct panvk_image *img0 =
++               container_of(iview0->vk.image, struct panvk_image, vk);
++            if (iview0->pview.first_level == 0 &&
++                iview0->pview.first_layer == 0 &&
++                img0->v5_crc_state && !img0->v5_crc_state->disabled &&
++                panvk_priv_mem_bo(img0->v5_crc_mem) != NULL) {
++               struct pan_fb_layout tmp = render->fb.layout;
++               tmp.sample_count = render->fb.nr_samples;
++               GENX(pan_select_fb_tile_size)(&tmp);
++               if (tmp.tile_size_px == 256)
++                  crc_img = img0;
++            }
++         }
++      }
++      if (crc_img) {
++         struct pan_kmod_bo *crc_bo = panvk_priv_mem_bo(crc_img->v5_crc_mem)->bo;
++         if (render->fb.bo_count < ARRAY_SIZE(render->fb.bos)) {
++            render->fb.bos[render->fb.bo_count++] = crc_bo;
++            render->fb.v5_crc_state = crc_img->v5_crc_state;
++            render->fb.v5_crc_base = panvk_priv_mem_dev_addr(crc_img->v5_crc_mem);
++            render->fb.v5_crc_stride_B = crc_img->v5_crc_stride_B;
++            render->fb.v5_crc_active = true;
++         } else {
++            crc_img->v5_crc_state->valid = false;
++         }
++      } else {
++         bool disable_permanently =
++            !cmdbuf->v5_one_time_submit ||
++            cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++         for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
++            const VkRenderingAttachmentInfo *att =
++               &pRenderingInfo->pColorAttachments[i];
++            if (att->imageView != VK_NULL_HANDLE &&
++                att->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
++               VK_FROM_HANDLE(panvk_image_view, iv, att->imageView);
++               struct panvk_image *im =
++                  container_of(iv->vk.image, struct panvk_image, vk);
++               if (im->v5_crc_state) {
++                  im->v5_crc_state->valid = false;
++                  if (disable_permanently)
++                     im->v5_crc_state->disabled = true;
++               }
++            }
++            if (att->resolveImageView != VK_NULL_HANDLE &&
++                att->resolveMode != VK_RESOLVE_MODE_NONE) {
++               VK_FROM_HANDLE(panvk_image_view, rv, att->resolveImageView);
++               struct panvk_image *rim =
++                  container_of(rv->vk.image, struct panvk_image, vk);
++               if (rim->v5_crc_state) {
++                  rim->v5_crc_state->valid = false;
++                  if (disable_permanently)
++                     rim->v5_crc_state->disabled = true;
++               }
++            }
++         }
++      }
++   }
++#endif
++
+    /* Try to optimize and remove unnecessary resolves if we can */
+    GENX(pan_fb_fold_resolve_into_store)(&render->fb.layout,
+                                         &render->fb.resolve,
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index b0046b2..fe7efbe 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -401,6 +401,11 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
+ #if PAN_ARCH == 5
+    panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pBlitImageInfo->srcImage));
+    panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pBlitImageInfo->dstImage));
++   {
++      struct panvk_image *dimg = panvk_image_from_handle(pBlitImageInfo->dstImage);
++      if (dimg->v5_crc_state)
++         dimg->v5_crc_state->valid = false;
++   }
+    v5_add_img_bos(cmdbuf, pBlitImageInfo->srcImage);
+    v5_add_img_bos(cmdbuf, pBlitImageInfo->dstImage);
+ #endif
+@@ -420,6 +425,11 @@ panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
+ 
+ #if PAN_ARCH == 5
+    panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pResolveImageInfo->dstImage));
++   {
++      struct panvk_image *dimg = panvk_image_from_handle(pResolveImageInfo->dstImage);
++      if (dimg->v5_crc_state)
++         dimg->v5_crc_state->valid = false;
++   }
+    v5_add_img_bos(cmdbuf, pResolveImageInfo->srcImage);
+    v5_add_img_bos(cmdbuf, pResolveImageInfo->dstImage);
+ #endif
+@@ -501,6 +511,8 @@ panvk_per_arch(CmdClearColorImage)(VkCommandBuffer commandBuffer, VkImage image,
+    v5_add_img_bos(cmdbuf, image);
+    if (drm_is_afbc(img->vk.drm_format_mod))
+       img->v5_afbc_initialized = true;
++   if (img->v5_crc_state)
++      img->v5_crc_state->valid = false;
+ #endif
+    meta_gfx_start(cmdbuf, &save);
+    vk_meta_clear_color_image(&cmdbuf->vk, &dev->meta, &img->vk, imageLayout,
+@@ -612,6 +624,8 @@ panvk_per_arch(CmdCopyBufferToImage2)(
+ 
+ #if PAN_ARCH == 5
+    panvk_v5_ensure_afbc_init(cmdbuf, img);
++   if (img->v5_crc_state)
++      img->v5_crc_state->valid = false;
+    v5_add_buf_bo(cmdbuf, pCopyBufferToImageInfo->srcBuffer);
+    v5_add_img_bos(cmdbuf, pCopyBufferToImageInfo->dstImage);
+ #endif
+@@ -786,6 +800,8 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
+ #if PAN_ARCH == 5
+    panvk_v5_ensure_afbc_init(cmdbuf, src_img);
+    panvk_v5_ensure_afbc_init(cmdbuf, dst_img);
++   if (dst_img->v5_crc_state)
++      dst_img->v5_crc_state->valid = false;
+    v5_add_img_bos(cmdbuf, pCopyImageInfo->srcImage);
+    v5_add_img_bos(cmdbuf, pCopyImageInfo->dstImage);
+ #endif
+@@ -882,6 +898,13 @@ panvk_per_arch(cmd_transition_image_layout)(
+ #if PAN_ARCH == 5
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, cmdbuf);
+    VK_FROM_HANDLE(panvk_image, img, barrier->image);
++   if (img && img->v5_crc_state &&
++       barrier->srcQueueFamilyIndex != barrier->dstQueueFamilyIndex &&
++       barrier->srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED &&
++       barrier->srcQueueFamilyIndex != VK_QUEUE_FAMILY_EXTERNAL &&
++       barrier->srcQueueFamilyIndex != VK_QUEUE_FAMILY_FOREIGN_EXT) {
++      img->v5_crc_state->valid = false;
++   }
+    if (img && drm_is_afbc(img->vk.drm_format_mod) &&
+        !img->v5_afbc_initialized &&
+        barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+-- 
+2.43.0
+

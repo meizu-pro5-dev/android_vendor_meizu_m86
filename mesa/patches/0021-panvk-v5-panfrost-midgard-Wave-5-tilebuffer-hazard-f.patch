@@ -1,0 +1,1171 @@
+From 2549dcc5c7d65ad077be948b11c4b5f231b4d8c5 Mon Sep 17 00:00:00 2001
+From: panvk-v5 <panvk-v5@localhost>
+Date: Mon, 21 Dec 2026 19:45:09 +0000
+Subject: [PATCH 15/15] panvk/v5, panfrost/midgard: Wave 5 tilebuffer hazard
+ fix, UBO qword vectorization, 8r occupancy, and stencil bbox
+
+---
+ .../compiler/midgard/midgard_compile.c        |   4 +-
+ src/panfrost/compiler/midgard/midgard_ra.c    | 171 ++++++++-
+ .../compiler/midgard/mir_promote_uniforms.c   | 164 ++++++--
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c    | 356 +++++++++++++++++-
+ src/panfrost/vulkan/panvk_cmd_draw.h          |  11 +
+ src/panfrost/vulkan/panvk_vX_cmd_draw.c       |  15 +
+ src/panfrost/vulkan/panvk_vX_cmd_meta.c       |  39 ++
+ src/panfrost/vulkan/panvk_vX_shader.c         | 120 ++++++
+ 8 files changed, 829 insertions(+), 51 deletions(-)
+
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+index 25f5a54..5428d12 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.c
++++ b/src/panfrost/compiler/midgard/midgard_compile.c
+@@ -749,8 +749,8 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_ac
+       NIR_PASS(progress, nir, nir_opt_cse);
+ 
+       nir_opt_peephole_select_options peephole_select_options = {
+-         .limit = 64,
+-         .expensive_alu_ok = true,
++         .limit = (nir->info.stage == MESA_SHADER_FRAGMENT) ? 6 : 64,
++         .expensive_alu_ok = (nir->info.stage != MESA_SHADER_FRAGMENT),
+       };
+       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
+       NIR_PASS(progress, nir, nir_opt_algebraic);
+diff --git a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/midgard/midgard_ra.c
+index 12aedfe..038f003 100644
+--- a/src/panfrost/compiler/midgard/midgard_ra.c
++++ b/src/panfrost/compiler/midgard/midgard_ra.c
+@@ -2277,9 +2277,12 @@ r22_solution_port_conflicts(const struct lcra_state *l, unsigned temp_count)
+ }
+ 
+ static struct lcra_state *
+-allocate_registers(compiler_context *ctx, bool *spilled)
++allocate_registers_ex(compiler_context *ctx, bool *spilled,
++                      unsigned wr_cap_override)
+ {
+    unsigned max_wr = max_work_registers(ctx);
++   if (wr_cap_override > 0 && wr_cap_override < max_wr)
++      max_wr = wr_cap_override;
+    bool legacy = use_legacy_ra();
+ 
+    struct lcra_state *l = build_ra_state(ctx, max_wr, legacy);
+@@ -2380,6 +2383,12 @@ done:
+    return l;
+ }
+ 
++static struct lcra_state *
++allocate_registers(compiler_context *ctx, bool *spilled)
++{
++   return allocate_registers_ex(ctx, spilled, 0);
++}
++
+ /* ============================================================================
+  * Install Allocated Registers & Permuted Swizzles / Writemasks into MIR
+  * ============================================================================ */
+@@ -3009,7 +3018,7 @@ r22_pick_remat_ubo_node(compiler_context *ctx, struct lcra_state *l,
+       if (l->class[u] != REG_CLASS_WORK) continue;
+       if (l->spill_cost[u] < 0) continue;
+       if (def_cnt[u] != 1) continue;
+-      if (use_bundles[u] == 0 || use_bundles[u] > 4) continue;
++      if (use_bundles[u] == 0 || use_bundles[u] > 6) continue;
+       if (peak_hits[u] == 0) continue;
+ 
+       midgard_instruction *def = def_ins[u];
+@@ -3146,6 +3155,62 @@ mir_remat_ubo_node(compiler_context *ctx, unsigned node,
+    }
+ }
+ 
++static void
++r22_filter_occ8_spills(compiler_context *ctx, struct lcra_state *st,
++                       uint16_t *out_touches)
++{
++   unsigned max_blk = 0;
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      if ((unsigned)blk->name + 1 > max_blk)
++         max_blk = (unsigned)blk->name + 1;
++   }
++   unsigned *depth = calloc(max_blk + 1, sizeof(unsigned));
++   uint8_t *in_loop = calloc(ctx->temp_count + 1, 1);
++   memset(out_touches, 0, ctx->temp_count * sizeof(uint16_t));
++
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      for (unsigned s = 0; s < ARRAY_SIZE(blk->successors); ++s) {
++         midgard_block *succ = blk->successors[s];
++         if (succ && succ->name <= blk->name) {
++            for (unsigned b = succ->name; b <= (unsigned)blk->name && b < max_blk; ++b)
++               depth[b]++;
++         }
++      }
++   }
++
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      bool looped = ((unsigned)blk->name < max_blk) && (depth[blk->name] > 0);
++      mir_foreach_instr_in_block(blk, ins) {
++         if (ins->dest < ctx->temp_count) {
++            if (out_touches[ins->dest] < UINT16_MAX)
++               out_touches[ins->dest]++;
++            if (looped)
++               in_loop[ins->dest] = 1;
++         }
++         mir_foreach_src(ins, s) {
++            unsigned src = ins->src[s];
++            if (src < ctx->temp_count) {
++               if (out_touches[src] < UINT16_MAX)
++                  out_touches[src]++;
++               if (looped)
++                  in_loop[src] = 1;
++            }
++         }
++      }
++   }
++
++   for (unsigned i = 0; i < ctx->temp_count; ++i) {
++      if (in_loop[i] || out_touches[i] == 0 || out_touches[i] > 16)
++         lcra_set_node_spill_cost(st, i, -1);
++   }
++
++   free(in_loop);
++   free(depth);
++}
++
+ void
+ mir_ra(compiler_context *ctx)
+ {
+@@ -3169,7 +3234,7 @@ mir_ra(compiler_context *ctx)
+          unsigned c8_uses = 0;
+          signed c8_node =
+             (!l->legacy && l->spill_class == REG_CLASS_WORK &&
+-             uniforms == 16 && cliff8_remats < 4 && use_remat_ubo())
++             uniforms >= 15 && cliff8_remats < 8 && use_remat_ubo())
+                ? r22_pick_remat_ubo_node(ctx, l, 8, &c8_def, &c8_blk, &c8_uses)
+                : -1;
+ 
+@@ -3177,7 +3242,7 @@ mir_ra(compiler_context *ctx)
+             mir_remat_ubo_node(ctx, (unsigned)c8_node, c8_def, c8_blk);
+             cliff8_remats++;
+          } else if (l->spill_class == REG_CLASS_WORK && uniforms > 8) {
+-            mir_demote_uniforms(ctx, MAX2(uniforms - 2, 8));
++            mir_demote_uniforms(ctx, MAX2(uniforms - 1, 8));
+          } else if (spill_node == -1) {
+             fprintf(stderr, "ERROR: Failed to choose spill node\n");
+             lcra_free(l);
+@@ -3237,9 +3302,9 @@ mir_ra(compiler_context *ctx)
+             /* Mali-T760 silicon cliff: 7r is 24-31% faster than 8r! */
+             target_wr = 7;
+             max_remats = 3;
+-         } else if (cur_wr >= 9 && cur_wr <= 12) {
++         } else if (cur_wr >= 9 && cur_wr <= 13) {
+             target_wr = 8;
+-            max_remats = (shader_qw >= 1000) ? 10 : 6;
++            max_remats = (shader_qw >= 600) ? 12 : 8;
+          }
+       }
+ 
+@@ -3339,6 +3404,100 @@ mir_ra(compiler_context *ctx)
+       }
+    }
+ 
++   /* Bounded cold non-loop TLS spill to cross the 8-register (2 threads/pipe =
++    * 128 threads/core) occupancy cliff on heavy fragment ubershaders whose
++    * 9..12 work-register peak lives purely inside cold non-loop branches. */
++   if (l && !l->legacy && ctx->stage == MESA_SHADER_FRAGMENT &&
++       !ctx->inputs->is_blend && spill_count == 0) {
++      unsigned shader_qw = 0;
++      mir_foreach_block(ctx, _blk)
++         shader_qw += ((midgard_block *)_blk)->quadword_count;
++      unsigned cur_wr = r22_solution_work_regs(ctx, l);
++
++      if (shader_qw >= 150 && cur_wr >= 9 && cur_wr <= 12 &&
++          max_work_registers(ctx) >= 8) {
++         const unsigned max_occ_spills = (shader_qw >= 500) ? 14u : ((shader_qw >= 280) ? 10u : 5u);
++         const unsigned max_occ_touches = (shader_qw >= 500) ? 60u : ((shader_qw >= 280) ? 42u : 20u);
++         bool occ_reachable = false;
++
++         struct lcra_state *dry = build_ra_state(ctx, 8, false);
++         if (dry) {
++            unsigned *dry_pre =
++               mem_dup(dry->solutions, dry->node_count * sizeof(unsigned));
++            uint16_t *touches = calloc(ctx->temp_count + 1, sizeof(uint16_t));
++            dry->class_size[REG_CLASS_WORK] = 16 * 8;
++            r22_filter_occ8_spills(ctx, dry, touches);
++
++            unsigned touch_sum = 0;
++            for (unsigned step = 0; step < max_occ_spills; ++step) {
++               r22_reset_solutions(dry, dry_pre);
++               if (r22_solve(dry, 8, 0, true)) {
++                  occ_reachable = true;
++                  break;
++               }
++               if (dry->spill_class != REG_CLASS_WORK)
++                  break;
++               signed sn = mir_choose_spill_node(ctx, dry);
++               if (sn < 0 || (unsigned)sn >= ctx->temp_count)
++                  break;
++               if (touch_sum + touches[sn] > max_occ_touches)
++                  break;
++               touch_sum += touches[sn];
++               dry->alignment[sn] = 0;
++               lcra_set_node_spill_cost(dry, (unsigned)sn, -1);
++
++               for (unsigned mode = 0; mode < 5; ++mode) {
++                  r22_reset_solutions(dry, dry_pre);
++                  if (r22_solve(dry, 8, mode, true)) {
++                     occ_reachable = true;
++                     break;
++                  }
++               }
++               if (occ_reachable)
++                  break;
++            }
++            free(touches);
++            free(dry_pre);
++            lcra_free(dry);
++         }
++
++         if (occ_reachable) {
++            bool occ_spilled = true;
++            for (unsigned step = 0; step <= max_occ_spills + 2; ++step) {
++               lcra_free(l);
++               occ_spilled = false;
++               l = allocate_registers_ex(ctx, &occ_spilled, 8);
++               if (!l || !occ_spilled)
++                  break;
++               if (l->spill_class != REG_CLASS_WORK || step == max_occ_spills + 2)
++                  break;
++               uint16_t *touches = calloc(ctx->temp_count + 1, sizeof(uint16_t));
++               r22_filter_occ8_spills(ctx, l, touches);
++               free(touches);
++               signed sn = mir_choose_spill_node(ctx, l);
++               if (sn < 0)
++                  break;
++               mir_spill_register(ctx, (unsigned)sn, REG_CLASS_WORK, &spill_count);
++               mir_squeeze_index(ctx);
++               mir_invalidate_liveness(ctx);
++            }
++            if (occ_spilled) {
++               int fb = 64;
++               while (occ_spilled && fb-- > 0) {
++                  if (l) lcra_free(l);
++                  l = allocate_registers(ctx, &occ_spilled);
++                  if (!occ_spilled || !l) break;
++                  signed sn = mir_choose_spill_node(ctx, l);
++                  if (sn < 0) break;
++                  mir_spill_register(ctx, (unsigned)sn, l->spill_class, &spill_count);
++                  mir_squeeze_index(ctx);
++                  mir_invalidate_liveness(ctx);
++               }
++            }
++         }
++      }
++   }
++
+    ctx->info->tls_size = spill_count * 16;
+ 
+    install_registers(ctx, l);
+diff --git a/src/panfrost/compiler/midgard/mir_promote_uniforms.c b/src/panfrost/compiler/midgard/mir_promote_uniforms.c
+index 2334efb..82dd08a 100644
+--- a/src/panfrost/compiler/midgard/mir_promote_uniforms.c
++++ b/src/panfrost/compiler/midgard/mir_promote_uniforms.c
+@@ -41,6 +41,8 @@ mir_is_pushable_ubo(compiler_context *ctx, midgard_instruction *ins)
+ struct mir_ubo_block {
+    BITSET_DECLARE(uses, MAX_UBO_QWORDS);
+    BITSET_DECLARE(pushed, MAX_UBO_QWORDS);
++   uint32_t weight[MAX_UBO_QWORDS];
++   uint16_t use_cnt[MAX_UBO_QWORDS];
+ };
+ 
+ struct mir_ubo_analysis {
+@@ -58,63 +60,151 @@ mir_analyze_ranges(compiler_context *ctx)
+ 
+    res.blocks = calloc(res.nr_blocks, sizeof(struct mir_ubo_block));
+ 
+-   mir_foreach_instr_global(ctx, ins) {
+-      if (!mir_is_pushable_ubo(ctx, ins))
+-         continue;
+-
+-      unsigned ubo = midgard_unpack_ubo_index_imm(ins->load_store);
+-      unsigned offset = ins->constants.u32[0] / 16;
++   unsigned max_blk = 0;
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      if ((unsigned)blk->name + 1 > max_blk)
++         max_blk = (unsigned)blk->name + 1;
++   }
++   unsigned *depth = calloc(max_blk + 1, sizeof(unsigned));
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      for (unsigned s = 0; s < ARRAY_SIZE(blk->successors); ++s) {
++         midgard_block *succ = blk->successors[s];
++         if (!succ)
++            continue;
++         if (succ->name <= blk->name) {
++            for (unsigned b = succ->name; b <= (unsigned)blk->name && b < max_blk; ++b)
++               depth[b]++;
++         }
++      }
++   }
++   static const uint32_t pow10[5] = { 1, 10, 100, 1000, 10000 };
+ 
+-      assert(ubo < res.nr_blocks);
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      unsigned d = ((unsigned)blk->name < max_blk) ? MIN2(depth[blk->name], 4u) : 0u;
++      uint32_t w = pow10[d];
+ 
+-      /* Blend constants are always loaded from the sysval UBO in blend shaders,
+-       * do not push them. */
+-      if (ctx->stage == MESA_SHADER_FRAGMENT) {
+-         /* PAN_UBO_SYSVALS from the gallium driver */
+-         unsigned sysval_ubo = 1;
+-         if(ubo == sysval_ubo && offset == 0)
++      mir_foreach_instr_in_block(blk, ins) {
++         if (!mir_is_pushable_ubo(ctx, ins))
+             continue;
+-      }
+ 
+-      if (offset < MAX_UBO_QWORDS)
+-         BITSET_SET(res.blocks[ubo].uses, offset);
++         unsigned ubo = midgard_unpack_ubo_index_imm(ins->load_store);
++         unsigned offset = ins->constants.u32[0] / 16;
++
++         assert(ubo < res.nr_blocks);
++
++         /* Blend constants are always loaded from the sysval UBO in blend shaders,
++          * do not push them. */
++         if (ctx->stage == MESA_SHADER_FRAGMENT) {
++            /* PAN_UBO_SYSVALS from the gallium driver */
++            unsigned sysval_ubo = 1;
++            if (ubo == sysval_ubo && offset == 0)
++               continue;
++         }
++
++         if (offset < MAX_UBO_QWORDS) {
++            BITSET_SET(res.blocks[ubo].uses, offset);
++            uint64_t nw = (uint64_t)res.blocks[ubo].weight[offset] + w;
++            res.blocks[ubo].weight[offset] = (uint32_t)MIN2(nw, 0x3fffffffULL);
++            if (res.blocks[ubo].use_cnt[offset] < UINT16_MAX)
++               res.blocks[ubo].use_cnt[offset]++;
++         }
++      }
+    }
+ 
++   free(depth);
+    return res;
+ }
+ 
+-/* Select UBO words to push. A sophisticated implementation would consider the
+- * number of uses and perhaps the control flow to estimate benefit. This is not
+- * sophisticated. Select from the last UBO first to prioritize sysvals. */
++struct mir_ubo_cand {
++   uint16_t ubo;
++   uint16_t vec4;
++   uint32_t weight;
++   uint16_t use_cnt;
++   uint64_t score;
++};
+ 
++static int
++mir_ubo_cand_cmp(const void *a, const void *b)
++{
++   const struct mir_ubo_cand *ca = a;
++   const struct mir_ubo_cand *cb = b;
++   if (ca->score != cb->score)
++      return (cb->score > ca->score) ? 1 : -1;
++   if (ca->ubo != cb->ubo)
++      return (int)cb->ubo - (int)ca->ubo;
++   return (int)ca->vec4 - (int)cb->vec4;
++}
++
++/* Select UBO qwords to push in descending loop/reuse benefit order:
++ * - Slots 0..7 (dedicated u0..u7) are 100% free of work-register cost.
++ * - Slots 8..15 (shared r15..r8) permanently consume 128-bit work registers,
++ *   so under non-trivial register pressure (>= 6 regs) only promote uniforms
++ *   read inside a loop or reused >= 2 times (weight >= 2).
++ */
+ static void
+ mir_pick_ubo(struct pan_ubo_push *push, struct mir_ubo_analysis *analysis,
+-             unsigned max_qwords)
++             unsigned max_qwords, unsigned pressure)
+ {
+    unsigned max_words = MIN2(PAN_MAX_PUSH, max_qwords * 4);
++   unsigned total = 0;
+ 
+-   for (signed ubo = analysis->nr_blocks - 1; ubo >= 0; --ubo) {
+-      struct mir_ubo_block *block = &analysis->blocks[ubo];
++   for (unsigned ubo = 0; ubo < analysis->nr_blocks; ++ubo) {
++      unsigned vec4;
++      BITSET_FOREACH_SET(vec4, analysis->blocks[ubo].uses, MAX_UBO_QWORDS)
++         total++;
++   }
++   if (!total)
++      return;
++
++   struct mir_ubo_cand *cands = malloc(total * sizeof(*cands));
++   if (!cands)
++      return;
+ 
++   unsigned n = 0;
++   for (unsigned ubo = 0; ubo < analysis->nr_blocks; ++ubo) {
++      struct mir_ubo_block *block = &analysis->blocks[ubo];
+       unsigned vec4;
+       BITSET_FOREACH_SET(vec4, block->uses, MAX_UBO_QWORDS) {
+-         /* Don't push more than possible */
+-         if (push->count > max_words - 4)
+-            return;
++         uint32_t w = block->weight[vec4];
++         uint16_t cnt = block->use_cnt[vec4];
++         uint64_t sysval_bonus = (ubo + 1 == analysis->nr_blocks) ? 2ULL : 0ULL;
++         cands[n++] = (struct mir_ubo_cand){
++            .ubo = (uint16_t)ubo,
++            .vec4 = (uint16_t)vec4,
++            .weight = w,
++            .use_cnt = cnt,
++            .score = (uint64_t)w * 8ULL + (uint64_t)cnt * 2ULL + sysval_bonus,
++         };
++      }
++   }
+ 
+-         for (unsigned offs = 0; offs < 4; ++offs) {
+-            struct pan_ubo_word word = {
+-               .ubo = ubo,
+-               .offset = (vec4 * 16) + (offs * 4),
+-            };
++   qsort(cands, n, sizeof(*cands), mir_ubo_cand_cmp);
+ 
+-            push->words[push->count++] = word;
+-         }
++   for (unsigned i = 0; i < n; ++i) {
++      if (push->count > max_words - 4)
++         break;
+ 
+-         /* Mark it as pushed so we can rewrite */
+-         BITSET_SET(block->pushed, vec4);
++      /* Slots >= 8 borrow r15..r8; don't trade a full 128-bit work register
++       * across the whole shader for a single top-level LD_UBO when pressure >= 6. */
++      if (push->count >= 32 && pressure >= 6 && cands[i].weight < 2)
++         continue;
++
++      unsigned ubo = cands[i].ubo;
++      unsigned vec4 = cands[i].vec4;
++      for (unsigned offs = 0; offs < 4; ++offs) {
++         struct pan_ubo_word word = {
++            .ubo = ubo,
++            .offset = (vec4 * 16) + (offs * 4),
++         };
++         push->words[push->count++] = word;
+       }
++      BITSET_SET(analysis->blocks[ubo].pushed, vec4);
+    }
++
++   free(cands);
+ }
+ 
+ #if 0
+@@ -268,11 +358,13 @@ midgard_promote_uniforms(compiler_context *ctx)
+ 
+    struct mir_ubo_analysis analysis = mir_analyze_ranges(ctx);
+ 
+-   unsigned work_count = mir_work_heuristic(ctx, &analysis);
++   unsigned pressure = mir_estimate_pressure(ctx);
++   unsigned uniform_count = mir_promoteable_uniform_count(&analysis);
++   unsigned work_count = (uniform_count <= 8 || pressure > 15) ? 16 : 8;
+    unsigned promoted_count = 24 - work_count;
+ 
+    /* Ensure we are 16 byte aligned to avoid underallocations */
+-   mir_pick_ubo(&ctx->info->push, &analysis, promoted_count);
++   mir_pick_ubo(&ctx->info->push, &analysis, promoted_count, pressure);
+    ctx->info->push.count = ALIGN_POT(ctx->info->push.count, 4);
+ 
+    /* First, figure out special indices a priori so we don't recompute a lot */
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index f8c1b48..4de53ee 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -55,6 +55,8 @@ struct libpan_draw_helper_attrib_info;
+ 
+ struct panvk_draw_data {
+ #if PAN_ARCH == 5
++   bool v5_use_tight_scissor;
++   VkRect2D v5_tight_scissor;
+    bool v5_deindexed;
+    int32_t v5_base_vertex_offset;
+    uint64_t v5_vertex_ids;
+@@ -376,7 +378,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+          cfg.properties.work_register_count = MAX2(fs_info->work_reg_count, binfo->work_reg_count);
+          cfg.legacy_blend_shader = binfo->legacy_shader;
+          bool force_ez_with_discard = !test_z && !test_s && !oq;
+-         cfg.properties.shader_reads_tilebuffer = fs_info->fs.outputs_read || binfo->any_dest_read ||
++         cfg.properties.shader_reads_tilebuffer = fs_info->fs.outputs_read ||
+             (force_ez_with_discard && fs_info->fs.can_discard);
+          cfg.properties.shader_contains_discard = !force_ez_with_discard && fs_info->fs.can_discard;
+          cfg.multisample_misc.evaluate_per_sample =
+@@ -427,8 +429,25 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+       cfg.stencil_front.mask = ds->stencil.front.compare_mask;
+       cfg.stencil_back.mask = ds->stencil.back.compare_mask;
+ 
++#if PAN_ARCH == 5
++      bool front_writes_s =
++         test_s &&
++         (ds->stencil.front.op.fail != VK_STENCIL_OP_KEEP ||
++          ds->stencil.front.op.pass != VK_STENCIL_OP_KEEP ||
++          ds->stencil.front.op.depth_fail != VK_STENCIL_OP_KEEP);
++      bool back_writes_s =
++         test_s &&
++         (ds->stencil.back.op.fail != VK_STENCIL_OP_KEEP ||
++          ds->stencil.back.op.pass != VK_STENCIL_OP_KEEP ||
++          ds->stencil.back.op.depth_fail != VK_STENCIL_OP_KEEP);
++      cfg.stencil_mask_misc.stencil_mask_front =
++         front_writes_s ? ds->stencil.front.write_mask : 0;
++      cfg.stencil_mask_misc.stencil_mask_back =
++         back_writes_s ? ds->stencil.back.write_mask : 0;
++#else
+       cfg.stencil_mask_misc.stencil_mask_front = ds->stencil.front.write_mask;
+       cfg.stencil_mask_misc.stencil_mask_back = ds->stencil.back.write_mask;
++#endif
+ 
+       cfg.stencil_front.reference_value = ds->stencil.front.reference;
+       cfg.stencil_back.reference_value = ds->stencil.back.reference;
+@@ -900,8 +919,9 @@ panvk_draw_prepare_attributes(struct panvk_cmd_buffer *cmdbuf,
+ }
+ 
+ static void
+-panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
+-                    struct mali_viewport_packed *vpd)
++panvk_emit_viewport_ex(struct panvk_cmd_buffer *cmdbuf,
++                       const VkRect2D *override_scissor,
++                       struct mali_viewport_packed *vpd)
+ {
+    const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
+ 
+@@ -909,7 +929,7 @@ panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
+       return;
+ 
+    const VkViewport *viewport = &vp->viewports[0];
+-   const VkRect2D *scissor = &vp->scissors[0];
++   const VkRect2D *scissor = override_scissor ? override_scissor : &vp->scissors[0];
+    float minz, maxz;
+    panvk_depth_range(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state.vp,
+                      &minz, &maxz);
+@@ -976,10 +996,21 @@ panvk_draw_prepare_viewport(struct panvk_cmd_buffer *cmdbuf,
+       if (!vp.gpu)
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+-      panvk_emit_viewport(cmdbuf, vp.cpu);
++      panvk_emit_viewport_ex(cmdbuf, NULL, vp.cpu);
+       cmdbuf->state.gfx.vpd = vp.gpu;
+    }
+ 
++#if PAN_ARCH == 5
++   if (draw->v5_use_tight_scissor) {
++      struct pan_ptr vp = panvk_cmd_alloc_desc(cmdbuf, VIEWPORT);
++      if (!vp.gpu)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      panvk_emit_viewport_ex(cmdbuf, &draw->v5_tight_scissor, vp.cpu);
++      draw->viewport = vp.gpu;
++      return VK_SUCCESS;
++   }
++#endif
++
+    draw->viewport = cmdbuf->state.gfx.vpd;
+    return VK_SUCCESS;
+ }
+@@ -1642,6 +1673,310 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+    return VK_SUCCESS;
+ }
+ 
++#if PAN_ARCH == 5
++static inline bool
++panvk_v5_stencil_cmp(VkCompareOp op, uint8_t s_val, uint8_t ref, uint8_t mask)
++{
++   /* Vulkan 1.3 spec 28.9: reference is first operand, destination stencil is second. */
++   uint8_t lhs = ref & mask;
++   uint8_t rhs = s_val & mask;
++   switch (op) {
++   case VK_COMPARE_OP_NEVER:
++      return false;
++   case VK_COMPARE_OP_LESS:
++      return lhs < rhs;
++   case VK_COMPARE_OP_EQUAL:
++      return lhs == rhs;
++   case VK_COMPARE_OP_LESS_OR_EQUAL:
++      return lhs <= rhs;
++   case VK_COMPARE_OP_GREATER:
++      return lhs > rhs;
++   case VK_COMPARE_OP_NOT_EQUAL:
++      return lhs != rhs;
++   case VK_COMPARE_OP_GREATER_OR_EQUAL:
++      return lhs >= rhs;
++   case VK_COMPARE_OP_ALWAYS:
++   default:
++      return true;
++   }
++}
++
++static inline uint8_t
++panvk_v5_stencil_apply_op(VkStencilOp op, uint8_t cur, uint8_t ref, uint8_t wmask)
++{
++   uint8_t res;
++   switch (op) {
++   case VK_STENCIL_OP_KEEP:
++      return cur;
++   case VK_STENCIL_OP_ZERO:
++      res = 0;
++      break;
++   case VK_STENCIL_OP_REPLACE:
++      res = ref;
++      break;
++   case VK_STENCIL_OP_INCREMENT_AND_CLAMP:
++      res = cur < 255 ? (uint8_t)(cur + 1) : 255;
++      break;
++   case VK_STENCIL_OP_DECREMENT_AND_CLAMP:
++      res = cur > 0 ? (uint8_t)(cur - 1) : 0;
++      break;
++   case VK_STENCIL_OP_INVERT:
++      res = (uint8_t)~cur;
++      break;
++   case VK_STENCIL_OP_INCREMENT_AND_WRAP:
++      res = (uint8_t)(cur + 1);
++      break;
++   case VK_STENCIL_OP_DECREMENT_AND_WRAP:
++      res = (uint8_t)(cur - 1);
++      break;
++   default:
++      res = cur;
++      break;
++   }
++   return (cur & ~wmask) | (res & wmask);
++}
++
++static inline void
++panvk_v5_stencil_union_bbox(struct panvk_rendering_state *render, uint8_t val,
++                            uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
++{
++   if (val == 0 || x0 >= x1 || y0 >= y1)
++      return;
++   unsigned w = val >> 6;
++   uint64_t bit = 1ULL << (val & 63);
++   if (!(render->v5_stencil_present[w] & bit)) {
++      render->v5_stencil_bbox[val].min_x = x0;
++      render->v5_stencil_bbox[val].min_y = y0;
++      render->v5_stencil_bbox[val].max_x = x1;
++      render->v5_stencil_bbox[val].max_y = y1;
++      render->v5_stencil_present[w] |= bit;
++   } else {
++      render->v5_stencil_bbox[val].min_x = MIN2(render->v5_stencil_bbox[val].min_x, x0);
++      render->v5_stencil_bbox[val].min_y = MIN2(render->v5_stencil_bbox[val].min_y, y0);
++      render->v5_stencil_bbox[val].max_x = MAX2(render->v5_stencil_bbox[val].max_x, x1);
++      render->v5_stencil_bbox[val].max_y = MAX2(render->v5_stencil_bbox[val].max_y, y1);
++   }
++}
++
++/* Returns true if the draw is 100% stencil-culled and can be skipped completely. */
++static bool
++panvk_v5_process_stencil_draw(struct panvk_cmd_buffer *cmdbuf,
++                              struct panvk_draw_data *draw)
++{
++   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++   if (!render->v5_stencil_track_valid)
++      return false;
++
++   if (!has_stencil_att(cmdbuf))
++      return false;
++
++   const struct vk_dynamic_graphics_state *dyns =
++      &cmdbuf->vk.dynamic_graphics_state;
++   const struct vk_depth_stencil_state *ds = &dyns->ds;
++   if (!ds->stencil.test_enable)
++      return false;
++
++   if (dyns->rs.rasterizer_discard_enable || dyns->vp.viewport_count < 1 ||
++       dyns->vp.scissor_count < 1)
++      return false;
++
++   const struct panvk_shader_variant *fs =
++      panvk_shader_only_variant(get_fs(cmdbuf));
++   if (fs && (fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL))) {
++      render->v5_stencil_track_valid = false;
++      return false;
++   }
++
++   /* Compute draw's effective half-open pixel bounds [dx0, dx1) x [dy0, dy1) */
++   const VkViewport *viewport = &dyns->vp.viewports[0];
++   const VkRect2D *scissor = &dyns->vp.scissors[0];
++   const struct pan_fb_layout *fb = &render->fb.layout;
++   int dx0 = (int)viewport->x;
++   int dx1 = (int)(viewport->x + viewport->width);
++   int dy0 = MIN2((int)viewport->y, (int)(viewport->y + viewport->height));
++   int dy1 = MAX2((int)viewport->y, (int)(viewport->y + viewport->height));
++
++   dx0 = MAX2(dx0, MAX2(0, scissor->offset.x));
++   dy0 = MAX2(dy0, MAX2(0, scissor->offset.y));
++   dx1 = MIN2(dx1, scissor->offset.x + (int)scissor->extent.width);
++   dy1 = MIN2(dy1, scissor->offset.y + (int)scissor->extent.height);
++   if (fb->width_px && fb->height_px) {
++      dx1 = MIN2(dx1, (int)fb->width_px);
++      dy1 = MIN2(dy1, (int)fb->height_px);
++   }
++   if (dx0 >= dx1 || dy0 >= dy1)
++      return false;
++
++   const VkPrimitiveTopology topo = dyns->ia.primitive_topology;
++   const bool is_tri =
++      topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
++      topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
++      topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
++      topo == VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA;
++   const bool check_front = !is_tri || !(dyns->rs.cull_mode & VK_CULL_MODE_FRONT_BIT);
++   const bool check_back = is_tri && !(dyns->rs.cull_mode & VK_CULL_MODE_BACK_BIT);
++   if (!check_front && !check_back)
++      return false;
++
++   const bool front_wr =
++      check_front && (ds->stencil.front.write_mask & 0xff) != 0 &&
++      (ds->stencil.front.op.fail != VK_STENCIL_OP_KEEP ||
++       ds->stencil.front.op.pass != VK_STENCIL_OP_KEEP ||
++       ds->stencil.front.op.depth_fail != VK_STENCIL_OP_KEEP);
++   const bool back_wr =
++      check_back && (ds->stencil.back.write_mask & 0xff) != 0 &&
++      (ds->stencil.back.op.fail != VK_STENCIL_OP_KEEP ||
++       ds->stencil.back.op.pass != VK_STENCIL_OP_KEEP ||
++       ds->stencil.back.op.depth_fail != VK_STENCIL_OP_KEEP);
++
++   if (!front_wr && !back_wr) {
++      /* Read-only stencil test: check if stencil == 0 fails on all active faces */
++      if (cmdbuf->state.gfx.occlusion_query.mode != MALI_OCCLUSION_MODE_DISABLED ||
++          (fs && fs->info.writes_global))
++         return false;
++
++      bool zero_passes = false;
++      if (check_front &&
++          panvk_v5_stencil_cmp(ds->stencil.front.op.compare, 0,
++                               ds->stencil.front.reference & 0xff,
++                               ds->stencil.front.compare_mask & 0xff))
++         zero_passes = true;
++      if (check_back &&
++          panvk_v5_stencil_cmp(ds->stencil.back.op.compare, 0,
++                               ds->stencil.back.reference & 0xff,
++                               ds->stencil.back.compare_mask & 0xff))
++         zero_passes = true;
++
++      if (zero_passes)
++         return false;
++
++      /* Union bboxes of all non-zero stencil values v in 1..255 that pass */
++      int ux0 = INT32_MAX, uy0 = INT32_MAX, ux1 = -1, uy1 = -1;
++      for (unsigned w = 0; w < 4; w++) {
++         uint64_t m = render->v5_stencil_present[w];
++         while (m) {
++            int bit = u_bit_scan64(&m);
++            unsigned v = w * 64 + (unsigned)bit;
++            if (v == 0)
++               continue;
++            bool passes = false;
++            if (check_front &&
++                panvk_v5_stencil_cmp(ds->stencil.front.op.compare, (uint8_t)v,
++                                     ds->stencil.front.reference & 0xff,
++                                     ds->stencil.front.compare_mask & 0xff))
++               passes = true;
++            if (!passes && check_back &&
++                panvk_v5_stencil_cmp(ds->stencil.back.op.compare, (uint8_t)v,
++                                     ds->stencil.back.reference & 0xff,
++                                     ds->stencil.back.compare_mask & 0xff))
++               passes = true;
++            if (passes) {
++               ux0 = MIN2(ux0, (int)render->v5_stencil_bbox[v].min_x);
++               uy0 = MIN2(uy0, (int)render->v5_stencil_bbox[v].min_y);
++               ux1 = MAX2(ux1, (int)render->v5_stencil_bbox[v].max_x);
++               uy1 = MAX2(uy1, (int)render->v5_stencil_bbox[v].max_y);
++            }
++         }
++      }
++
++      int tx0 = MAX2(dx0, ux0);
++      int ty0 = MAX2(dy0, uy0);
++      int tx1 = MIN2(dx1, ux1);
++      int ty1 = MIN2(dy1, uy1);
++      if (tx0 >= tx1 || ty0 >= ty1)
++         return true; /* 100% of pixels in draw_sc fail stencil with KEEP! */
++
++      if (tx0 > dx0 || ty0 > dy0 || tx1 < dx1 || ty1 < dy1) {
++         draw->v5_use_tight_scissor = true;
++         draw->v5_tight_scissor = (VkRect2D){
++            .offset = { .x = tx0, .y = ty0 },
++            .extent = { .width = (uint32_t)(tx1 - tx0),
++                        .height = (uint32_t)(ty1 - ty0) },
++         };
++      }
++      return false;
++   }
++
++   /* Stencil-modifying draw: snapshot existing present values so cascading updates
++    * within a single draw don't chain onto newly added values. */
++   uint64_t snap_present[4];
++   memcpy(snap_present, render->v5_stencil_present, sizeof(snap_present));
++   struct panvk_v5_stencil_rect snap_bbox[256];
++   for (unsigned w = 0; w < 4; w++) {
++      uint64_t m = snap_present[w];
++      while (m) {
++         int bit = u_bit_scan64(&m);
++         unsigned v = w * 64 + (unsigned)bit;
++         snap_bbox[v] = render->v5_stencil_bbox[v];
++      }
++   }
++
++   const struct vk_stencil_test_face_state *faces[2] = {
++      front_wr ? &ds->stencil.front : NULL,
++      back_wr ? &ds->stencil.back : NULL,
++   };
++
++   for (unsigned fi = 0; fi < 2; fi++) {
++      const struct vk_stencil_test_face_state *f = faces[fi];
++      if (!f)
++         continue;
++      uint8_t ref = f->reference & 0xff;
++      uint8_t cmask = f->compare_mask & 0xff;
++      uint8_t wmask = f->write_mask & 0xff;
++
++      /* Transition from stencil_val == 0 anywhere inside [dx0, dx1) x [dy0, dy1) */
++      if (panvk_v5_stencil_cmp(f->op.compare, 0, ref, cmask)) {
++         if (f->op.pass != VK_STENCIL_OP_KEEP) {
++            uint8_t nv = panvk_v5_stencil_apply_op(f->op.pass, 0, ref, wmask);
++            panvk_v5_stencil_union_bbox(render, nv, dx0, dy0, dx1, dy1);
++         }
++         if (has_depth_att(cmdbuf) && ds->depth.test_enable &&
++             f->op.depth_fail != VK_STENCIL_OP_KEEP) {
++            uint8_t nv = panvk_v5_stencil_apply_op(f->op.depth_fail, 0, ref, wmask);
++            panvk_v5_stencil_union_bbox(render, nv, dx0, dy0, dx1, dy1);
++         }
++      } else if (f->op.fail != VK_STENCIL_OP_KEEP) {
++         uint8_t nv = panvk_v5_stencil_apply_op(f->op.fail, 0, ref, wmask);
++         panvk_v5_stencil_union_bbox(render, nv, dx0, dy0, dx1, dy1);
++      }
++
++      /* Transitions from existing non-zero stencil values overlapping [dx0..dx1) */
++      for (unsigned w = 0; w < 4; w++) {
++         uint64_t m = snap_present[w];
++         while (m) {
++            int bit = u_bit_scan64(&m);
++            unsigned v = w * 64 + (unsigned)bit;
++            if (v == 0)
++               continue;
++            int ix0 = MAX2(dx0, (int)snap_bbox[v].min_x);
++            int iy0 = MAX2(dy0, (int)snap_bbox[v].min_y);
++            int ix1 = MIN2(dx1, (int)snap_bbox[v].max_x);
++            int iy1 = MIN2(dy1, (int)snap_bbox[v].max_y);
++            if (ix0 >= ix1 || iy0 >= iy1)
++               continue;
++
++            if (panvk_v5_stencil_cmp(f->op.compare, (uint8_t)v, ref, cmask)) {
++               if (f->op.pass != VK_STENCIL_OP_KEEP) {
++                  uint8_t nv = panvk_v5_stencil_apply_op(f->op.pass, (uint8_t)v, ref, wmask);
++                  panvk_v5_stencil_union_bbox(render, nv, ix0, iy0, ix1, iy1);
++               }
++               if (has_depth_att(cmdbuf) && ds->depth.test_enable &&
++                   f->op.depth_fail != VK_STENCIL_OP_KEEP) {
++                  uint8_t nv = panvk_v5_stencil_apply_op(f->op.depth_fail, (uint8_t)v, ref, wmask);
++                  panvk_v5_stencil_union_bbox(render, nv, ix0, iy0, ix1, iy1);
++               }
++            } else if (f->op.fail != VK_STENCIL_OP_KEEP) {
++               uint8_t nv = panvk_v5_stencil_apply_op(f->op.fail, (uint8_t)v, ref, wmask);
++               panvk_v5_stencil_union_bbox(render, nv, ix0, iy0, ix1, iy1);
++            }
++         }
++      }
++   }
++
++   return false;
++}
++#endif
++
+ static void
+ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+ {
+@@ -1664,9 +1999,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+       gfx_state_set_dirty(cmdbuf, FS);
+       gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+    }
++   if (panvk_v5_process_stencil_draw(cmdbuf, draw)) {
++      cmdbuf->state.gfx.fs.required = prev_fs_req;
++      return;
++   }
+ #endif
+ 
+-   result = prepare_draw(cmdbuf, draw);
++      result = prepare_draw(cmdbuf, draw);
+    if (result != VK_SUCCESS)
+       return;
+ 
+@@ -2381,6 +2720,9 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+    /* When resuming from a suspended pass, the state should be unchanged. */
+    if (resuming && cmdbuf->cur_batch) {
+       state->render.flags = pRenderingInfo->flags;
++#if PAN_ARCH == 5
++      state->render.v5_stencil_track_valid = false;
++#endif
+    } else {
+       /* If we're not resuming, cur_batch should be NULL.  However, this
+        * currently isn't true because of how events are implemented.
+@@ -2452,7 +2794,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+ #endif
+ 
+       panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
+-      cmdbuf->state.gfx.render.fb.needs_load = !resuming;
++cmdbuf->state.gfx.render.fb.needs_load = !resuming;
+    }
+ 
+    if (!cmdbuf->cur_batch)
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index ceacec8..08d763f 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -99,6 +99,17 @@ struct panvk_rendering_state {
+ #endif
+    } fb;
+ 
++#if PAN_ARCH == 5
++   /* Exact per-value upper-bound pixel bounding boxes [min, max) for stencil
++    * values 1..255 when a primary render pass clears stencil to 0 across the
++    * full attachment. Used to tighten full-screen stencil-clipped draws. */
++   struct panvk_v5_stencil_rect {
++      uint16_t min_x, min_y, max_x, max_y;
++   } v5_stencil_bbox[256];
++   uint64_t v5_stencil_present[4];
++   bool v5_stencil_track_valid;
++#endif
++
+ #if PAN_ARCH >= 10
+    struct pan_ptr fbds;
+    uint64_t tiler;
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 6001cf5..7615876 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -696,6 +696,21 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
+    GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.spill.store);
+ 
+ #if PAN_ARCH == 5
++   memset(render->v5_stencil_present, 0, sizeof(render->v5_stencil_present));
++   render->v5_stencil_track_valid =
++      s_att != NULL &&
++      !(pRenderingInfo->flags &
++        (VK_RENDERING_RESUMING_BIT |
++         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) &&
++      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++      !cmdbuf->state.gfx.vk_meta &&
++      render->layer_count == 1 && render->view_mask == 0 &&
++      s_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
++      (s_att->clearValue.depthStencil.stencil & 0xff) == 0 &&
++      pRenderingInfo->renderArea.offset.x == 0 &&
++      pRenderingInfo->renderArea.offset.y == 0 &&
++      pRenderingInfo->renderArea.extent.width >= render->fb.layout.width_px &&
++      pRenderingInfo->renderArea.extent.height >= render->fb.layout.height_px;
+    {
+       bool can_crc = cmdbuf->v5_one_time_submit &&
+                      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_meta.c b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+index 40def62..8e019f5 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -472,6 +472,45 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
+    vk_meta_clear_attachments(&cmdbuf->vk, &dev->meta, &render, attachmentCount,
+                              pAttachments, rectCount, pRects);
+    meta_gfx_end(cmdbuf, &save);
++#if PAN_ARCH == 5
++   if (cmdbuf->state.gfx.render.v5_stencil_track_valid) {
++      struct panvk_rendering_state *rs_st = &cmdbuf->state.gfx.render;
++      for (uint32_t a = 0; a < attachmentCount; a++) {
++         if (!(pAttachments[a].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT))
++            continue;
++         uint8_t cval = pAttachments[a].clearValue.depthStencil.stencil & 0xff;
++         if (cval != 0)
++            continue;
++         for (uint32_t r = 0; r < rectCount; r++) {
++            if (pRects[r].baseArrayLayer != 0 || pRects[r].layerCount == 0)
++               continue;
++            int cx0 = MAX2(0, pRects[r].rect.offset.x);
++            int cy0 = MAX2(0, pRects[r].rect.offset.y);
++            int cx1 = MIN2((int)rs_st->fb.layout.width_px,
++                           pRects[r].rect.offset.x + (int)pRects[r].rect.extent.width);
++            int cy1 = MIN2((int)rs_st->fb.layout.height_px,
++                           pRects[r].rect.offset.y + (int)pRects[r].rect.extent.height);
++            if (cx0 >= cx1 || cy0 >= cy1)
++               continue;
++            for (unsigned w = 0; w < 4; w++) {
++               uint64_t m = rs_st->v5_stencil_present[w];
++               while (m) {
++                  int bit = u_bit_scan64(&m);
++                  unsigned v = w * 64 + (unsigned)bit;
++                  if (v == 0)
++                     continue;
++                  if (cx0 <= (int)rs_st->v5_stencil_bbox[v].min_x &&
++                      cy0 <= (int)rs_st->v5_stencil_bbox[v].min_y &&
++                      cx1 >= (int)rs_st->v5_stencil_bbox[v].max_x &&
++                      cy1 >= (int)rs_st->v5_stencil_bbox[v].max_y) {
++                     rs_st->v5_stencil_present[w] &= ~(1ULL << bit);
++                  }
++               }
++            }
++         }
++      }
++   }
++#endif
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 20cc9e6..8680217 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -367,6 +367,58 @@ panvk_get_nir_options(UNUSED struct vk_physical_device *vk_pdev,
+       pan_arch(phys_dev->kmod.dev->props.gpu_id));
+ }
+ 
++#if PAN_ARCH == 5
++static bool
++panvk_v5_vectorize_ubo_qwords(nir_shader *nir)
++{
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_builder b = nir_builder_create(impl);
++      bool impl_prog = false;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_ubo)
++               continue;
++            if (intr->def.bit_size != 32 ||
++                !nir_src_is_const(intr->src[0]) ||
++                !nir_src_is_const(intr->src[1]))
++               continue;
++            uint32_t off = (uint32_t)nir_src_as_uint(intr->src[1]);
++            unsigned ncomp = intr->def.num_components;
++            if ((off & 3u) != 0 || (off & 0xfu) + ncomp * 4u > 16u)
++               continue;
++            if (ncomp == 4 && (off & 0xfu) == 0)
++               continue;
++
++            uint32_t qoff = off & ~0xfu;
++            unsigned first_c = (off & 0xfu) >> 2;
++            b.cursor = nir_before_instr(instr);
++            nir_def *q = nir_load_ubo(
++               &b, 4, 32, intr->src[0].ssa, nir_imm_int(&b, (int)qoff),
++               .align_mul = 16, .align_offset = 0,
++               .range_base = qoff, .range = 16);
++            nir_def *res =
++               nir_channels(&b, q, BITFIELD_RANGE(first_c, ncomp));
++            nir_def_replace(&intr->def, res);
++            impl_prog = true;
++         }
++      }
++      if (impl_prog) {
++         nir_progress(true, impl, nir_metadata_control_flow);
++         progress = true;
++      }
++   }
++   if (progress) {
++      NIR_PASS(_, nir, nir_opt_cse);
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
++   return progress;
++}
++#endif
++
+ #if PAN_ARCH == 5
+ static bool
+ panvk_v5_fp16_mediump_enabled(void)
+@@ -469,6 +521,69 @@ panvk_v5_lower_subgroup_size_1_instr(nir_builder *b, nir_intrinsic_instr *intr,
+ }
+ #endif
+ 
++#if PAN_ARCH == 5
++/* Lower SPIR-V RelaxedPrecision (mediump/lowp) local pure-float variables to
++ * float16_t before nir_lower_io_vars_to_temporaries so fragment outputs stay
++ * float32 for Midgard fixed-function writeout and integer variables stay 32-bit.
++ */
++static void
++panvk_v5_lower_mediump_float_vars(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT ||
++       !panvk_v5_fp16_mediump_enabled())
++      return;
++
++   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
++   NIR_PASS(_, nir, nir_split_var_copies);
++   NIR_PASS(_, nir, nir_lower_var_copies);
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   if (!impl)
++      return;
++
++   unsigned count = 0;
++   bool has_float_mp = false;
++   nir_foreach_function_temp_variable(var, impl) {
++      count++;
++      if (var->data.precision == GLSL_PRECISION_MEDIUM ||
++          var->data.precision == GLSL_PRECISION_LOW) {
++         const struct glsl_type *t = glsl_without_array(var->type);
++         if (glsl_get_base_type(t) == GLSL_TYPE_FLOAT &&
++             glsl_get_bit_size(t) == 32)
++            has_float_mp = true;
++      }
++   }
++   if (!has_float_mp)
++      return;
++
++   uint8_t *saved_prec = calloc(count, sizeof(uint8_t));
++   if (!saved_prec)
++      return;
++
++   unsigned idx = 0;
++   nir_foreach_function_temp_variable(var, impl) {
++      saved_prec[idx] = var->data.precision;
++      if (var->data.precision == GLSL_PRECISION_MEDIUM ||
++          var->data.precision == GLSL_PRECISION_LOW) {
++         const struct glsl_type *t = glsl_without_array(var->type);
++         if (glsl_get_base_type(t) != GLSL_TYPE_FLOAT ||
++             glsl_get_bit_size(t) != 32) {
++            var->data.precision = GLSL_PRECISION_HIGH;
++         }
++      }
++      idx++;
++   }
++
++   NIR_PASS(_, nir, nir_lower_mediump_vars, nir_var_function_temp);
++
++   idx = 0;
++   nir_foreach_function_temp_variable(var, impl) {
++      var->data.precision = saved_prec[idx++];
++   }
++   free(saved_prec);
++}
++#endif
++
+ static void
+ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+                      nir_shader *nir,
+@@ -476,6 +591,10 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
+ {
+    struct panvk_physical_device *pdev = to_panvk_physical_device(vk_pdev);
+ 
++#if PAN_ARCH == 5
++   panvk_v5_lower_mediump_float_vars(nir);
++#endif
++
+    /* Ensure to regroup output variables at the same location */
+    if (nir->info.stage == MESA_SHADER_FRAGMENT)
+       NIR_PASS(_, nir, nir_opt_vectorize_io_vars, nir_var_shader_out);
+@@ -1065,6 +1184,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+       nir_progress(true, nir_shader_get_entrypoint(nir),
+                    nir_metadata_control_flow);
+       nir->info.num_ubos = MAX2(nir->info.num_ubos, push_ubo + 1);
++      panvk_v5_vectorize_ubo_qwords(nir);
+       if (nir->info.stage == MESA_SHADER_VERTEX ||
+           nir->info.stage == MESA_SHADER_FRAGMENT) {
+          uint32_t n_ubos = MIN2(nir->info.num_ubos, 32u);
+-- 
+2.43.0
+

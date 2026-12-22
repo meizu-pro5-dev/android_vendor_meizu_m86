@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Meizu PRO 5 Mainline Project <m86@meizu-pro5-dev.local>
+Date: Sun, 20 Dec 2026 14:57:00 +0000
+Subject: [PATCH] glsl: accept #version 320 es as ES 3.10 on ES 3.1-only drivers
+
+On OpenGL ES 3.1-only drivers (such as Mesa Panfrost on Midgard), accept
+shaders declaring `#version 320 es` as GLSL ES 3.10 while continuing to
+report OpenGL ES 3.1 honestly. Shaders that only use ES 3.10 features
+compile cleanly, while shaders using ES 3.20-only stages or builtins still
+fail safely during parsing.
+---
+diff --git a/src/compiler/glsl/glsl_parser_extras.cpp b/src/compiler/glsl/glsl_parser_extras.cpp
+--- a/src/compiler/glsl/glsl_parser_extras.cpp
++++ b/src/compiler/glsl/glsl_parser_extras.cpp
+@@ -417,6 +417,23 @@
+       }
+    }
+ 
++   /* Midgard / ES 3.1 compat: accept `#version 320 es` as ES 3.10 when ES 3.10
++    * is supported, so apps that blindly stamp `#version 320 es` on ordinary
++    * VS/FS/CS shaders compile cleanly while
++    * true ES 3.20-only builtins/stages still fail safely during parsing.
++    */
++   if (!supported && this->es_shader && this->language_version == 320) {
++      for (unsigned i = 0; i < this->num_supported_versions; i++) {
++         if (this->supported_versions[i].ver == 310 &&
++             this->supported_versions[i].es) {
++            this->language_version = 310;
++            this->gl_version = this->supported_versions[i].gl_ver;
++            supported = true;
++            break;
++         }
++      }
++   }
++
+    if (!supported) {
+       if (locp) {
+          _mesa_glsl_error(locp, this, "%s is not supported. "

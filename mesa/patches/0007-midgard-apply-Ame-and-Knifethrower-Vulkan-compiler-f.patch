@@ -1,0 +1,194 @@
+From 745852213107282b784f7ee43eb050cb294e1aa0 Mon Sep 17 00:00:00 2001
+From: panvk-v5-port <panvk@local>
+Date: Sun, 20 Dec 2026 17:00:46 +0000
+Subject: [PATCH 01/15] midgard: apply Ame and Knifethrower Vulkan compiler
+ fixes
+
+---
+ .../compiler/midgard/midgard_compile.c        | 44 +++++++++++++++++--
+ .../compiler/midgard/midgard_compile.h        |  5 ++-
+ .../compiler/midgard/midgard_nir_algebraic.py |  7 +++
+ .../compiler/midgard/midgard_schedule.c       |  3 +-
+ src/panfrost/compiler/pan_compiler.h          |  2 +
+ 5 files changed, 56 insertions(+), 5 deletions(-)
+
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+index f25b229..5436505 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.c
++++ b/src/panfrost/compiler/midgard/midgard_compile.c
+@@ -376,6 +376,12 @@ midgard_preprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
+    NIR_PASS(_, nir, nir_split_var_copies);
+    NIR_PASS(_, nir, nir_lower_var_copies);
+    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
++   /* SPIR-V can retain dynamically indexed private arrays. Midgard cannot
++    * consume derefs: use scratch for large arrays and selects for small ones. */
++   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
++            glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
++   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
++            nir_var_function_temp, ~0);
+    NIR_PASS(_, nir, nir_lower_var_copies);
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+ }
+@@ -465,6 +471,10 @@ midgard_postprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
+    NIR_PASS(_, nir, nir_lower_frexp);
+    NIR_PASS(_, nir, midgard_nir_lower_global_load);
+ 
++   NIR_PASS(_, nir, nir_lower_int64);
++   /* bit_count and bitfield_reverse: GL state tracker runs this, Vulkan must. */
++   NIR_PASS(_, nir, nir_lower_alu);
++
+    nir_lower_idiv_options idiv_options = {
+       .allow_fp16 = true,
+    };
+@@ -524,6 +534,7 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_ac
+       };
+       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
+       NIR_PASS(progress, nir, nir_opt_algebraic);
++      NIR_PASS(progress, nir, nir_lower_int64);
+       NIR_PASS(progress, nir, nir_opt_constant_folding);
+       NIR_PASS(progress, nir, nir_opt_undef);
+       NIR_PASS(progress, nir, nir_lower_undef_to_zero);
+@@ -1342,6 +1353,7 @@ emit_atomic(compiler_context *ctx, nir_intrinsic_instr *instr)
+ 
+          ins.src[1] = nir_src_index(ctx, src_offset);
+          ins.src_types[1] = nir_type_uint64;
++         ins.load_store.bitsize_toggle = true;
+       }
+    } else
+       mir_set_offset(ctx, &ins, src_offset,
+@@ -1472,12 +1484,14 @@ emit_image_op(compiler_context *ctx, nir_intrinsic_instr *instr)
+ 
+ static void
+ emit_attr_read(compiler_context *ctx, unsigned dest, unsigned offset,
+-               unsigned nr_comp, nir_alu_type t)
++               unsigned nr_comp, unsigned component, nir_alu_type t)
+ {
+    midgard_instruction ins = m_ld_attr_32(dest, PACK_LDST_ATTRIB_OFS(offset));
+    ins.load_store.arg_reg = REGISTER_LDST_ZERO;
+    ins.load_store.index_reg = REGISTER_LDST_ZERO;
+    ins.mask = mask_of(nr_comp);
++   for (unsigned i = 0; i < ARRAY_SIZE(ins.swizzle[0]); ++i)
++      ins.swizzle[0][i] = MIN2(i + component, COMPONENT_W);
+ 
+    /* Use the type appropriate load */
+    switch (t) {
+@@ -1597,7 +1611,7 @@ static void
+ emit_vertex_builtin(compiler_context *ctx, nir_intrinsic_instr *instr)
+ {
+    unsigned reg = nir_def_index(&instr->def);
+-   emit_attr_read(ctx, reg, vertex_builtin_arg(instr->intrinsic), 1,
++   emit_attr_read(ctx, reg, vertex_builtin_arg(instr->intrinsic), 1, 0,
+                   nir_type_int);
+ }
+ 
+@@ -1760,7 +1774,7 @@ emit_intrinsic(compiler_context *ctx, nir_intrinsic_instr *instr)
+          emit_varying_read(ctx, reg, offset, nr_comp, component,
+                            indirect_offset, t | instr->def.bit_size, is_flat);
+       } else if (ctx->stage == MESA_SHADER_VERTEX) {
+-         emit_attr_read(ctx, reg, offset, nr_comp, t);
++         emit_attr_read(ctx, reg, offset, nr_comp, component, t);
+       } else {
+          UNREACHABLE("Unknown load");
+       }
+@@ -3055,6 +3069,30 @@ midgard_compile_shader_nir(nir_shader *nir,
+    /* Optimisation passes */
+    optimise_nir(nir, ctx->quirks, inputs->is_blend, !inputs->no_fp16_accum);
+ 
++   /* Preserve typed color payloads for API blend/type-conversion shaders. */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && !inputs->is_blend) {
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++               if (instr->type != nir_instr_type_intrinsic) continue;
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               bool combined = intr->intrinsic == nir_intrinsic_store_combined_output_pan;
++               if (intr->intrinsic != nir_intrinsic_store_output && !combined) continue;
++               if (combined && !(nir_intrinsic_component(intr) & MIR_WRITEOUT_C)) continue;
++               nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++               if (sem.location < FRAG_RESULT_DATA0 || sem.location >= FRAG_RESULT_DATA0 + 8) continue;
++               unsigned rt = sem.location - FRAG_RESULT_DATA0;
++               if (sem.dual_source_blend_index)
++                  info->midgard.color_src1_type = nir_intrinsic_src_type(intr);
++               else
++                  info->midgard.color_types[rt] = nir_intrinsic_src_type(intr);
++               if (combined && (nir_intrinsic_component(intr) & MIR_WRITEOUT_2))
++                  info->midgard.color_src1_type = nir_intrinsic_dest_type(intr);
++            }
++         }
++      }
++   }
++
+    bool skip_internal = nir->info.internal;
+    skip_internal &= !(midgard_debug & MIDGARD_DBG_INTERNAL);
+ 
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.h b/src/panfrost/compiler/midgard/midgard_compile.h
+index c380419..be605f0 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.h
++++ b/src/panfrost/compiler/midgard/midgard_compile.h
+@@ -27,6 +27,7 @@ void midgard_compile_shader_nir(nir_shader *nir,
+  * solution. */
+ 
+ static const nir_shader_compiler_options midgard_nir_options = {
++   .lower_device_index_to_zero = true,
+    .lower_ffma16 = true,
+    .lower_ffma32 = true,
+    .lower_ffma64 = true,
+@@ -77,7 +78,9 @@ static const nir_shader_compiler_options midgard_nir_options = {
+    .lower_pack_split = true,
+    .lower_pack_64_2x32_split = true,
+    .lower_unpack_64_2x32_split = true,
+-   .lower_int64_options = nir_lower_imul_2x32_64,
++   .lower_int64_options = nir_lower_imul_2x32_64 | nir_lower_icmp64 |
++                          nir_lower_divmod64 | nir_lower_imul64 |
++                          nir_lower_shift64,
+ 
+    .lower_doubles_options = nir_lower_dmod,
+ 
+diff --git a/src/panfrost/compiler/midgard/midgard_nir_algebraic.py b/src/panfrost/compiler/midgard/midgard_nir_algebraic.py
+index 462e6f0..a8d97db 100644
+--- a/src/panfrost/compiler/midgard/midgard_nir_algebraic.py
++++ b/src/panfrost/compiler/midgard/midgard_nir_algebraic.py
+@@ -18,6 +18,13 @@ algebraic = [
+    # Midgard scales fsin/fcos arguments by pi.
+    (('fsin', a), ('fsin_mdg', ('fdiv', a, math.pi))),
+    (('fcos', a), ('fcos_mdg', ('fdiv', a, math.pi))),
++
++   # 64-bit pointer pack/unpack round-trips (needed by Vulkan BDA and meta shaders)
++   (('pack_64_2x32', a), ('ior', ('u2u64', 'a.x'), ('ishl', ('u2u64', 'a.y'), 32))),
++   (('pack_64_2x32_split', a, b), ('ior', ('u2u64', a), ('ishl', ('u2u64', b), 32))),
++   (('unpack_64_2x32', a), ('vec2', ('u2u32', a), ('u2u32', ('ushr', a, 32)))),
++   (('unpack_64_2x32_split_x', a), ('u2u32', a)),
++   (('unpack_64_2x32_split_y', a), ('u2u32', ('ushr', a, 32))),
+ ]
+ 
+ algebraic_late = [
+diff --git a/src/panfrost/compiler/midgard/midgard_schedule.c b/src/panfrost/compiler/midgard/midgard_schedule.c
+index 1c55e25..a4ac53d 100644
+--- a/src/panfrost/compiler/midgard/midgard_schedule.c
++++ b/src/panfrost/compiler/midgard/midgard_schedule.c
+@@ -1007,7 +1007,8 @@ mir_schedule_condition(compiler_context *ctx,
+             cond->swizzle[s][q + COMPONENT_W] = cond->swizzle[s][q];
+       }
+ 
+-      last->swizzle[condition_index][0] = COMPONENT_W;
++      for (unsigned q = 0; q < MIR_VEC_COMPONENTS; ++q)
++         last->swizzle[condition_index][q] = COMPONENT_W;
+    }
+ 
+    /* Schedule the unit: csel is always in the latter pipeline, so a csel
+diff --git a/src/panfrost/compiler/pan_compiler.h b/src/panfrost/compiler/pan_compiler.h
+index 9699457..c1f3adc 100644
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -340,6 +340,8 @@ struct bifrost_shader_info {
+ 
+ struct midgard_shader_info {
+    unsigned first_tag;
++   nir_alu_type color_types[8];
++   nir_alu_type color_src1_type;
+    union {
+       struct {
+          bool reads_raw_vertex_id;
+-- 
+2.43.0
+

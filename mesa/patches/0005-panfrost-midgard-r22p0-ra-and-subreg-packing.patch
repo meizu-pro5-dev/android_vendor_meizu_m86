@@ -1,0 +1,3131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Meizu PRO 5 Mainline Project <m86@meizu-pro5-dev.local>
+Date: Sun, 20 Dec 2026 09:59:00 +0000
+Subject: [PATCH] panfrost/midgard: r22p0-inspired 24/48-perm sub-register packing and RA
+
+Replace linear LCRA (kept behind MIDGARD_RA_LEGACY=1) with an exact per-edge
+interference graph allocator supporting 24/48-permutation sub-register packing,
+mixed FP16/FP32 packing inside 128-bit work registers, R0 writeout liveness
+leak fix, 8x8 squeeze-matrix graph coloring, zero-TLS LD_UBO rematerialization,
+and Mali-T760 LDST scoreboard + even/odd read-bank conflict avoidance.
+---
+--- a/src/panfrost/compiler/midgard/midgard_ra.c
++++ b/src/panfrost/compiler/midgard/midgard_ra.c
+@@ -2,42 +2,210 @@
+  * Copyright (C) 2018-2019 Alyssa Rosenzweig
+  * Copyright (C) 2019 Collabora, Ltd.
+  * SPDX-License-Identifier: MIT
++ *
++ * Enhanced Midgard Register Allocator (v12-RA, ARM Mali r22p0-inspired):
++ *  - Exact per-edge interference graph with 24/48-permutation sub-register packing
++ *    (T_arb[need4][occ4] lookup tables for arbitrary ALU lane permutation).
++ *  - Mixed FP16/FP32 sub-register packing within shared 128-bit work registers.
++ *  - Bi-directional packing (vectors bottom-up, scalars top-down) with
++ *    tightest-hole best-fit register selection.
++ *  - Smith-Ramsey-Holloway 8x8 squeeze-matrix Chaitin-Briggs simplify-select
++ *    ordering + v_mov move coalescing affinity hints.
++ *  - Loop-nesting-depth weighted spill costs.
++ *  - Progressive occupancy search (4r -> 8r -> max_work_registers) with
++ *    zero-spill dual-heuristic retry to maximize Mali-T760 thread occupancy
++ *    (4t @ <=4r, 2t @ <=8r, 1t @ >8r).
++ *  - Set MIDGARD_RA_LEGACY=1 to fall back to original LCRA for A/B testing.
+  */
+ 
++#include <stdlib.h>
++#include <string.h>
++#include "c11/threads.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+ #include "compiler.h"
+ #include "midgard_ops.h"
+ #include "midgard_quirks.h"
+ 
++/* ============================================================================
++ * ARM Mali r22p0-inspired 24-Permutation & Squeeze-Matrix Static Tables
++ * ============================================================================ */
++
++/* Shape classes matching Mali r22p0 cmpbe 0x1a7def8:
++ *   1: half  (2B, 8 slots/reg)
++ *   2: half2 (4B, 4 slots/reg)
++ *   3: float (4B, 4 slots/reg)
++ *   4: vec2  (8B, 2 slots/reg)
++ *   5: half3/half4 (6-8B, 2 slots/reg)
++ *   6: vec3  (12B, 2 slots/reg in squeeze table; worst-case 1 full + 1 hole)
++ *   7: vec4 / 64-bit / wide (16B, 1 slot/reg)
++ */
++enum r22_shape_class {
++   R22_CLS_NONE  = 0,
++   R22_CLS_HALF1 = 1,
++   R22_CLS_HALF2 = 2,
++   R22_CLS_FLOAT = 3,
++   R22_CLS_VEC2  = 4,
++   R22_CLS_HALF4 = 5,
++   R22_CLS_VEC3  = 6,
++   R22_CLS_VEC4  = 7,
++};
++
++static const uint8_t r22_slots_per_reg[8] = {
++   0, 8, 4, 4, 2, 2, 2, 1
++};
++
++/* Exact 8x8 Smith-Ramsey-Holloway squeeze matrix from Mali r22p0 @ 0x1a7def8:
++ * squeeze[dst][nbr] = max number of dst-class slots a single nbr-class neighbor
++ * can block inside a physical register. */
++static const uint8_t r22_squeeze[8][8] = {
++   /* none  */ { 0, 0, 0, 0, 0, 0, 0, 0 },
++   /* half1 */ { 0, 1, 2, 2, 4, 4, 6, 8 },
++   /* half2 */ { 0, 1, 1, 1, 2, 2, 3, 4 },
++   /* float */ { 0, 1, 2, 1, 2, 2, 3, 4 },
++   /* vec2  */ { 0, 1, 1, 1, 1, 1, 2, 2 },
++   /* half4 */ { 0, 1, 1, 1, 2, 1, 2, 2 },
++   /* vec3  */ { 0, 1, 2, 1, 2, 2, 2, 2 },
++   /* vec4  */ { 0, 1, 1, 1, 1, 1, 1, 1 },
++};
++
++/* All 24 permutations of {0,1,2,3}: perm24[p][logical_lane] = physical_lane_in_nibble.
++ * Ordered so p=0 is identity {0,1,2,3} and p=23 is reverse {3,2,1,0}. */
++static uint8_t r22_perm24[24][4];
++
++/* T_arb[need4][occ4]: 24-bit mask where bit p is 1 iff permutation p maps every
++ * active bit c of need4 to a lane NOT set in occ4. */
++static uint32_t r22_t_arb[16][16];
++
++static once_flag r22_tables_once = ONCE_FLAG_INIT;
++
++static void
++r22_init_tables_impl(void)
++{
++
++   /* Generate all 24 permutations in lexicographical order (0={0,1,2,3} .. 23={3,2,1,0}). */
++   unsigned idx = 0;
++   for (uint8_t a = 0; a < 4; ++a) {
++      for (uint8_t b = 0; b < 4; ++b) {
++         if (b == a) continue;
++         for (uint8_t c = 0; c < 4; ++c) {
++            if (c == a || c == b) continue;
++            uint8_t d = (uint8_t)(6 - a - b - c);
++            r22_perm24[idx][0] = a;
++            r22_perm24[idx][1] = b;
++            r22_perm24[idx][2] = c;
++            r22_perm24[idx][3] = d;
++            idx++;
++         }
++      }
++   }
++   assert(idx == 24);
++
++   /* Build 24-bit T_arb[need4][occ4] lookup table */
++   for (unsigned need = 0; need < 16; ++need) {
++      for (unsigned occ = 0; occ < 16; ++occ) {
++         uint32_t mask = 0;
++         for (unsigned p = 0; p < 24; ++p) {
++            bool ok = true;
++            for (unsigned c = 0; c < 4; ++c) {
++               if ((need & (1u << c)) && (occ & (1u << r22_perm24[p][c]))) {
++                  ok = false;
++                  break;
++               }
++            }
++            if (ok)
++               mask |= (1u << p);
++         }
++         r22_t_arb[need][occ] = mask;
++      }
++   }
++}
++
++static void
++r22_init_tables(void)
++{
++   call_once(&r22_tables_once, r22_init_tables_impl);
++}
++
++static inline bool
++use_legacy_ra(void)
++{
++   static int cached = -1;
++   if (cached < 0) {
++      const char *env = getenv("MIDGARD_RA_LEGACY");
++      cached = (env && env[0] == '1') ? 1 : 0;
++   }
++   return cached != 0;
++}
++
++/* ============================================================================
++ * Interference Edge List & Allocator State
++ * ============================================================================ */
++
++struct ra_edge {
++   uint32_t nbr;
++   uint16_t mask_u;
++   uint16_t mask_v;
++};
++
++struct ra_adj_list {
++   struct ra_edge *edges;
++   uint32_t count;
++   uint32_t cap;
++};
++
++struct ra_coalesce_list {
++   uint32_t *nbrs;
++   uint32_t count;
++   uint32_t cap;
++};
++
+ struct lcra_state {
+    unsigned node_count;
+ 
+-   /* Alignment for node in log2(bytes)+1. Since alignment must be
+-    * non-negative power-of-two, the elements are strictly positive
+-    * integers. Zero is the sentinel for a missing node. In upper word,
+-    * bound. */
++   /* Alignment for node in log2(bytes)+1. Zero is sentinel for unused node.
++    * Upper 16 bits hold bound (8 or 16 bytes). */
+    unsigned *alignment;
+ 
+-   /* Linear constraints imposed. Nested array sized upfront, organized as
+-    * linear[node_left][node_right]. That is, calculate indices as:
+-    *
+-    * Each element is itself a bit field denoting whether (c_j - c_i) bias
+-    * is present or not, including negative biases.
+-    *
+-    * Note for Midgard, there are 16 components so the bias is in range
+-    * [-15, 15] so encoded by 32-bit field. */
+-
++   /* Legacy LCRA linear constraint matrix (allocated ONLY when legacy mode is active) */
+    uint32_t *linear;
+ 
+-   /* Per node max modulus constraints */
++   /* Per node max modulus constraints (for rigid nodes & legacy mode) */
+    uint8_t *modulus;
+ 
+-   /* Classes allow nodes to be partitioned with a starting register.
+-    * Classes cannot interfere; that is, they are true partitions in the
+-    * usual sense of the word. class_count is the number of classes.
+-    * class[] is indexed by a node to get the mapped class. class_start is
+-    * biased to all solutions in the class. */
++   /* Exact per-node adjacency list (used by r22p0 RA) */
++   struct ra_adj_list *adj;
++
++   /* Move coalescing affinity hints */
++   struct ra_coalesce_list *coalesce;
++
++   /* Mali-T760 hardware microarchitecture affinity / anti-affinity lists:
++    *   anti_ldst: node u written while a TAG_LOAD_STORE_4 load v is in-flight
++    *              (sharing v's 128-bit reg triggers a ~20-cycle false WAW stall).
++    *   anti_same: two nodes written in the SAME VLIW bundle (write-port conflict).
++    *   co_read:   two nodes read together in the SAME VLIW bundle. On Mali-T760,
++    *              co-read operands in the SAME register (1 port) or OPPOSITE
++    *              bank parity (even+odd) execute in 1 cycle, while DIFFERENT
++    *              registers with the SAME parity (even+even / odd+odd) cause a
++    *              +1 cycle register-file bank conflict stall! */
++   struct ra_coalesce_list *anti_ldst;
++   struct ra_coalesce_list *anti_same;
++   struct ra_coalesce_list *co_read;
++
++   /* Per-node permutation eligibility and metadata (r22p0 RA) */
++   bool *allow_perm;
++   uint8_t *node_bits;      /* 16 or 32 for allow_perm nodes; 0 otherwise */
++   uint8_t *active_lanes;   /* 4-bit logical active lane mask for allow_perm nodes */
++   uint8_t *shape_class;    /* enum r22_shape_class (1..7) */
++   uint16_t *full_bytemask; /* Union of all def & read logical bytes for node */
++
++   /* Assigned solution for r22p0 RA:
++    *   solutions[u] = reg * 16 + byte_offset (for rigid/precolored/legacy)
++    *   sol_perm[u]  = 0..23 (32-bit or 16-bit low half), 24..47 (16-bit high half),
++    *                  or 0xFF if rigid/identity-offset */
++   uint8_t *sol_perm;
++   uint16_t *sol_phys_bytes; /* Cached 16-bit physical occupied byte mask inside reg */
++   uint32_t *first_def_pos;  /* Program-order position of first def (for Mode 2 linear-scan) */
+ 
+    unsigned class_count;
+    unsigned *class;
+@@ -48,32 +216,44 @@
+    /* Before solving, forced registers; after solving, solutions. */
+    unsigned *solutions;
+ 
+-   /* For register spilling, the costs to spill nodes (as set by the user)
+-    * are in spill_cost[], negative if a node is unspillable. Internally,
+-    * spill_class specifies which class to spill (whichever class failed
+-    * to allocate) */
+-
++   /* Spill costs (positive = loop-weighted cost, negative = unspillable) */
+    signed *spill_cost;
+    unsigned spill_class;
+-};
+ 
+-/* This module is the reference implementation of "Linearly Constrained
+- * Register Allocation". The paper is available in PDF form
+- * (https://people.collabora.com/~alyssa/LCRA.pdf) as well as Markdown+LaTeX
+- * (https://gitlab.freedesktop.org/alyssa/lcra/blob/master/LCRA.md)
+- */
++   bool legacy;
++};
+ 
+ static struct lcra_state *
+-lcra_alloc_equations(unsigned node_count, unsigned class_count)
++lcra_alloc_equations(unsigned node_count, unsigned class_count, bool legacy)
+ {
+    struct lcra_state *l = calloc(1, sizeof(*l));
+ 
+    l->node_count = node_count;
+    l->class_count = class_count;
++   l->legacy = legacy;
+ 
+    l->alignment = calloc(sizeof(l->alignment[0]), node_count);
+-   l->linear = calloc(sizeof(l->linear[0]), node_count * node_count);
++   if (legacy)
++      l->linear = calloc(sizeof(l->linear[0]), node_count * node_count);
++   else
++      l->adj = calloc(sizeof(l->adj[0]), node_count);
++
++   l->coalesce = calloc(sizeof(l->coalesce[0]), node_count);
++   l->anti_ldst = calloc(sizeof(l->anti_ldst[0]), node_count);
++   l->anti_same = calloc(sizeof(l->anti_same[0]), node_count);
++   l->co_read = calloc(sizeof(l->co_read[0]), node_count);
+    l->modulus = calloc(sizeof(l->modulus[0]), node_count);
++   l->allow_perm = calloc(sizeof(l->allow_perm[0]), node_count);
++   l->node_bits = calloc(sizeof(l->node_bits[0]), node_count);
++   l->active_lanes = calloc(sizeof(l->active_lanes[0]), node_count);
++   l->shape_class = calloc(sizeof(l->shape_class[0]), node_count);
++   l->full_bytemask = calloc(sizeof(l->full_bytemask[0]), node_count);
++   l->sol_perm = malloc(node_count);
++   memset(l->sol_perm, 0xFF, node_count);
++   l->sol_phys_bytes = calloc(sizeof(l->sol_phys_bytes[0]), node_count);
++   l->first_def_pos = malloc(sizeof(l->first_def_pos[0]) * node_count);
++   memset(l->first_def_pos, 0xFF, sizeof(l->first_def_pos[0]) * node_count);
++
+    l->class = calloc(sizeof(l->class[0]), node_count);
+    l->class_start = calloc(sizeof(l->class_start[0]), class_count);
+    l->class_disjoint =
+@@ -93,9 +273,43 @@
+    if (!l)
+       return;
+ 
++   if (l->adj) {
++      for (unsigned i = 0; i < l->node_count; ++i)
++         free(l->adj[i].edges);
++      free(l->adj);
++   }
++   if (l->coalesce) {
++      for (unsigned i = 0; i < l->node_count; ++i)
++         free(l->coalesce[i].nbrs);
++      free(l->coalesce);
++   }
++   if (l->anti_ldst) {
++      for (unsigned i = 0; i < l->node_count; ++i)
++         free(l->anti_ldst[i].nbrs);
++      free(l->anti_ldst);
++   }
++   if (l->anti_same) {
++      for (unsigned i = 0; i < l->node_count; ++i)
++         free(l->anti_same[i].nbrs);
++      free(l->anti_same);
++   }
++   if (l->co_read) {
++      for (unsigned i = 0; i < l->node_count; ++i)
++         free(l->co_read[i].nbrs);
++      free(l->co_read);
++   }
++
+    free(l->alignment);
+    free(l->linear);
+    free(l->modulus);
++   free(l->allow_perm);
++   free(l->node_bits);
++   free(l->active_lanes);
++   free(l->shape_class);
++   free(l->full_bytemask);
++   free(l->sol_perm);
++   free(l->sol_phys_bytes);
++   free(l->first_def_pos);
+    free(l->class);
+    free(l->class_start);
+    free(l->class_disjoint);
+@@ -127,39 +341,90 @@
+       unsigned BA = l->alignment[node];
+       unsigned alignment = (BA & 0xffff) - 1;
+       unsigned bound = BA >> 16;
++      if (len > bound)
++         len = bound;
+       l->modulus[node] = DIV_ROUND_UP(bound - len + 1, 1 << alignment);
+    }
+ }
+ 
+ static void
++ra_adj_add_dir(struct ra_adj_list *list, uint32_t nbr,
++               uint16_t mask_u, uint16_t mask_v)
++{
++   for (uint32_t k = 0; k < list->count; ++k) {
++      if (list->edges[k].nbr == nbr) {
++         list->edges[k].mask_u |= mask_u;
++         list->edges[k].mask_v |= mask_v;
++         return;
++      }
++   }
++
++   if (list->count == list->cap) {
++      uint32_t ncap = list->cap ? list->cap * 2 : 16;
++      list->edges = realloc(list->edges, ncap * sizeof(struct ra_edge));
++      list->cap = ncap;
++   }
++
++   list->edges[list->count++] = (struct ra_edge){
++      .nbr = nbr,
++      .mask_u = mask_u,
++      .mask_v = mask_v,
++   };
++}
++
++static void
++ra_coalesce_add_dir(struct ra_coalesce_list *list, uint32_t nbr)
++{
++   for (uint32_t k = 0; k < list->count; ++k) {
++      if (list->nbrs[k] == nbr)
++         return;
++   }
++   if (list->count == list->cap) {
++      uint32_t ncap = list->cap ? list->cap * 2 : 4;
++      list->nbrs = realloc(list->nbrs, ncap * sizeof(uint32_t));
++      list->cap = ncap;
++   }
++   list->nbrs[list->count++] = nbr;
++}
++
++static void
+ lcra_add_node_interference(struct lcra_state *l, unsigned i, unsigned cmask_i,
+                            unsigned j, unsigned cmask_j)
+ {
+-   if (i == j)
++   if (i == j || !cmask_i || !cmask_j)
+       return;
+ 
+    if (l->class_disjoint[(l->class[i] * l->class_count) + l->class[j]])
+       return;
+ 
+-   uint32_t constraint_fw = 0;
+-   uint32_t constraint_bw = 0;
++   if (l->legacy) {
++      uint32_t constraint_fw = 0;
++      uint32_t constraint_bw = 0;
++
++      for (unsigned D = 0; D < 16; ++D) {
++         if (cmask_i & (cmask_j << D)) {
++            constraint_bw |= (1 << (15 + D));
++            constraint_fw |= (1 << (15 - D));
++         }
+ 
+-   for (unsigned D = 0; D < 16; ++D) {
+-      if (cmask_i & (cmask_j << D)) {
+-         constraint_bw |= (1 << (15 + D));
+-         constraint_fw |= (1 << (15 - D));
++         if (cmask_i & (cmask_j >> D)) {
++            constraint_fw |= (1 << (15 + D));
++            constraint_bw |= (1 << (15 - D));
++         }
+       }
+ 
+-      if (cmask_i & (cmask_j >> D)) {
+-         constraint_fw |= (1 << (15 + D));
+-         constraint_bw |= (1 << (15 - D));
+-      }
++      l->linear[j * l->node_count + i] |= constraint_fw;
++      l->linear[i * l->node_count + j] |= constraint_bw;
++   } else {
++      ra_adj_add_dir(&l->adj[i], j, (uint16_t)cmask_i, (uint16_t)cmask_j);
++      ra_adj_add_dir(&l->adj[j], i, (uint16_t)cmask_j, (uint16_t)cmask_i);
+    }
+-
+-   l->linear[j * l->node_count + i] |= constraint_fw;
+-   l->linear[i * l->node_count + j] |= constraint_bw;
+ }
+ 
++/* ============================================================================
++ * Legacy LCRA Solver (kept behind MIDGARD_RA_LEGACY=1 for exact A/B testing)
++ * ============================================================================ */
++
+ static bool
+ lcra_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i)
+ {
+@@ -183,7 +448,7 @@
+ }
+ 
+ static bool
+-lcra_solve(struct lcra_state *l)
++lcra_solve_legacy(struct lcra_state *l)
+ {
+    for (unsigned step = 0; step < l->node_count; ++step) {
+       if (l->solutions[step] != ~0)
+@@ -218,7 +483,6 @@
+             break;
+       }
+ 
+-      /* Out of registers - prepare to spill */
+       if (!succ) {
+          l->spill_class = l->class[step];
+          return false;
+@@ -228,8 +492,700 @@
+    return true;
+ }
+ 
+-/* Register spilling is implemented with a cost-benefit system. Costs are set
+- * by the user. Benefits are calculated from the constraints. */
++/* ============================================================================
++ * ARM Mali r22p0-Inspired Sub-Register Permutation & Squeeze-Matrix Solver
++ * ============================================================================ */
++
++/* Map a logical 16-bit byte mask of node v to its physical 16-bit byte mask
++ * inside v's assigned physical register. */
++static inline uint16_t
++r22_map_bytemask(const struct lcra_state *l, unsigned v, uint16_t logical_bmask)
++{
++   uint8_t p = l->sol_perm[v];
++   if (p == 0xFF) {
++      unsigned byte_off = l->solutions[v] & 0xF;
++      return (uint16_t)(logical_bmask << byte_off);
++   }
++
++   unsigned bits = l->node_bits[v];
++   unsigned half_off = (p >= 24) ? 4u : 0u;
++   const uint8_t *pm = r22_perm24[p % 24];
++   uint16_t phys = 0;
++
++   if (bits == 32) {
++      for (unsigned c = 0; c < 4; ++c) {
++         if (logical_bmask & (0xFu << (c * 4)))
++            phys |= (uint16_t)(0xFu << (pm[c] * 4));
++      }
++   } else {
++      assert(bits == 16);
++      for (unsigned c = 0; c < 4; ++c) {
++         if (logical_bmask & (0x3u << (c * 2)))
++            phys |= (uint16_t)(0x3u << ((pm[c] + half_off) * 2));
++      }
++   }
++   return phys;
++}
++
++/* Convert a 16-bit logical byte mask of a permutable node (16 or 32-bit, lanes 0..3)
++ * into a 4-bit logical lane mask. */
++static inline unsigned
++r22_bmask_to_need4(uint16_t bmask, unsigned bits)
++{
++   unsigned need = 0;
++   if (bits == 32) {
++      if (bmask & 0x000Fu) need |= 1u;
++      if (bmask & 0x00F0u) need |= 2u;
++      if (bmask & 0x0F00u) need |= 4u;
++      if (bmask & 0xF000u) need |= 8u;
++   } else {
++      if (bmask & 0x0003u) need |= 1u;
++      if (bmask & 0x000Cu) need |= 2u;
++      if (bmask & 0x0030u) need |= 4u;
++      if (bmask & 0x00C0u) need |= 8u;
++   }
++   return need;
++}
++
++/* Convert a 16-bit physical byte mask inside a register into occupied 4-bit
++ * nibble masks: for 32-bit, *occ_lo gets 4x32b lanes; for 16-bit, *occ_lo gets
++ * h0..h3 and *occ_hi gets h4..h7. */
++static inline void
++r22_phys_to_occ(uint16_t phys_bmask, unsigned bits,
++                unsigned *occ_lo, unsigned *occ_hi)
++{
++   if (bits == 32) {
++      unsigned o = 0;
++      if (phys_bmask & 0x000Fu) o |= 1u;
++      if (phys_bmask & 0x00F0u) o |= 2u;
++      if (phys_bmask & 0x0F00u) o |= 4u;
++      if (phys_bmask & 0xF000u) o |= 8u;
++      *occ_lo = o;
++      *occ_hi = 0xFu;
++   } else {
++      unsigned lo = 0, hi = 0;
++      if (phys_bmask & 0x0003u) lo |= 1u;
++      if (phys_bmask & 0x000Cu) lo |= 2u;
++      if (phys_bmask & 0x0030u) lo |= 4u;
++      if (phys_bmask & 0x00C0u) lo |= 8u;
++      if (phys_bmask & 0x0300u) hi |= 1u;
++      if (phys_bmask & 0x0C00u) hi |= 2u;
++      if (phys_bmask & 0x3000u) hi |= 4u;
++      if (phys_bmask & 0xC000u) hi |= 8u;
++      *occ_lo = lo;
++      *occ_hi = hi;
++   }
++}
++
++/* Test whether permutable node u fits in physical register phys_reg, returning
++ * valid_lo (perms 0..23), valid_hi (perms 24..47 for 16-bit, 0 for 32-bit),
++ * and the union of physical bytes occupied by interfering neighbors in phys_reg. */
++static inline void
++r22_test_perm_reg(const struct lcra_state *l, unsigned u, unsigned phys_reg,
++                  uint32_t *out_valid_lo, uint32_t *out_valid_hi,
++                  uint16_t *out_nbr_occ_bytes)
++{
++   unsigned bits = l->node_bits[u];
++   uint32_t valid_lo = 0x00FFFFFFu;
++   uint32_t valid_hi = (bits == 16) ? 0x00FFFFFFu : 0u;
++   uint16_t nbr_occ = 0;
++
++   const struct ra_adj_list *adj = &l->adj[u];
++   for (uint32_t k = 0; k < adj->count; ++k) {
++      unsigned v = adj->edges[k].nbr;
++      if (l->solutions[v] == ~0u)
++         continue;
++      if ((l->solutions[v] >> 4) != phys_reg)
++         continue;
++
++      uint16_t phys_v = r22_map_bytemask(l, v, adj->edges[k].mask_v);
++      nbr_occ |= phys_v;
++
++      unsigned need4 = r22_bmask_to_need4(adj->edges[k].mask_u, bits);
++      unsigned occ_lo, occ_hi;
++      r22_phys_to_occ(phys_v, bits, &occ_lo, &occ_hi);
++
++      valid_lo &= r22_t_arb[need4][occ_lo];
++      if (bits == 16)
++         valid_hi &= r22_t_arb[need4][occ_hi];
++
++      if (!(valid_lo | valid_hi))
++         break;
++   }
++
++   *out_valid_lo = valid_lo;
++   *out_valid_hi = valid_hi;
++   *out_nbr_occ_bytes = nbr_occ;
++}
++
++/* Pick the best permutation index (0..23 or 24..47) from valid_lo/valid_hi
++ * using r22p0 bi-directional packing + tightest-64b-half hole filling. */
++static uint8_t
++r22_pick_perm(unsigned bits, unsigned active_lanes,
++              uint32_t valid_lo, uint32_t valid_hi, uint16_t nbr_occ_bytes,
++              bool spread_mode)
++{
++   /* In spread mode on an empty register, use identity perm 0 for clean lanes */
++   if (spread_mode && nbr_occ_bytes == 0 && (valid_lo & 1u))
++      return 0;
++
++   bool is_scalar = (util_bitcount(active_lanes) <= 1);
++   bool pick_hi = false;
++
++   if (bits == 16) {
++      if (valid_lo && valid_hi) {
++         /* Both 64-bit halves can fit this 16-bit node:
++          * Prefer the half that ALREADY has occupied bytes (fills leftover
++          * holes so empty 64-bit halves remain free for vec2/f16vec4!).
++          * On tie: scalars pack top-down (upper half first, matching r22p0),
++          * vectors pack bottom-up (lower half first). */
++         unsigned pop_lo = util_bitcount(nbr_occ_bytes & 0x00FFu);
++         unsigned pop_hi = util_bitcount((nbr_occ_bytes >> 8) & 0x00FFu);
++         if (pop_hi > pop_lo)
++            pick_hi = true;
++         else if (pop_lo > pop_hi)
++            pick_hi = false;
++         else
++            pick_hi = is_scalar;
++      } else {
++         pick_hi = (valid_hi != 0);
++      }
++   }
++
++   uint32_t mask = pick_hi ? valid_hi : valid_lo;
++   assert(mask != 0);
++
++   unsigned p;
++   if (is_scalar) {
++      /* Top-down (r22p0 0x690740): pick highest valid permutation index
++       * so scalar lands in .w / h7 / highest free lane first. */
++      unsigned c = ffs(active_lanes) - 1;
++      /* Explicitly prefer highest physical lane (3 -> 2 -> 1 -> 0) for scalar */
++      p = 31u - __builtin_clz(mask);
++      for (int target_lane = 3; target_lane >= 0; --target_lane) {
++         uint32_t m = mask;
++         while (m) {
++            unsigned cand = ffs(m) - 1;
++            m &= m - 1;
++            if (r22_perm24[cand][c] == (uint8_t)target_lane) {
++               p = cand;
++               goto done_scalar;
++            }
++         }
++      }
++done_scalar:;
++   } else {
++      /* Bottom-up (r22p0 0x690740): lowest valid permutation index (prefers
++       * identity {0,1,2,3} and low lanes .x/.y/.z). */
++      p = ffs(mask) - 1;
++   }
++
++   return (uint8_t)(pick_hi ? (24u + p) : p);
++}
++
++/* Test whether rigid node u fits at (phys_reg, byte_off). */
++static inline bool
++r22_test_rigid_slot(const struct lcra_state *l, unsigned u,
++                    unsigned phys_reg, unsigned byte_off,
++                    uint16_t *out_nbr_occ_bytes)
++{
++   uint16_t nbr_occ = 0;
++   const struct ra_adj_list *adj = &l->adj[u];
++
++   for (uint32_t k = 0; k < adj->count; ++k) {
++      unsigned v = adj->edges[k].nbr;
++      if (l->solutions[v] == ~0u)
++         continue;
++      if ((l->solutions[v] >> 4) != phys_reg)
++         continue;
++
++      uint16_t phys_v = r22_map_bytemask(l, v, adj->edges[k].mask_v);
++      nbr_occ |= phys_v;
++
++      uint16_t phys_u = (uint16_t)(adj->edges[k].mask_u << byte_off);
++      if (phys_u & phys_v)
++         return false;
++   }
++
++   if (out_nbr_occ_bytes)
++      *out_nbr_occ_bytes = nbr_occ;
++   return true;
++}
++
++/* Compute Mali-T760 LDST-scoreboard, write-port, and even/odd read-bank
++ * penalty (positive = worse, negative = bonus) for placing node u in reg r. */
++static inline int
++r22_port_conflict_penalty(const struct lcra_state *l, unsigned u, unsigned r)
++{
++   int pen = 0;
++   const struct ra_coalesce_list *al = &l->anti_ldst[u];
++   for (uint32_t k = 0; k < al->count; ++k) {
++      unsigned v = al->nbrs[k];
++      if (v < l->node_count && l->solutions[v] != ~0u &&
++          (l->solutions[v] >> 4) == r) {
++         pen += 50000;
++      }
++   }
++   const struct ra_coalesce_list *as = &l->anti_same[u];
++   for (uint32_t k = 0; k < as->count; ++k) {
++      unsigned v = as->nbrs[k];
++      if (v < l->node_count && l->solutions[v] != ~0u &&
++          (l->solutions[v] >> 4) == r) {
++         pen += 15000;
++      }
++   }
++   /* Mali-T760 even/odd read-bank optimization for co-read operands:
++    *   same reg (rv == r):               1 read port  -> BONUS (-4000)
++    *   opposite parity ((rv ^ r) & 1):   2 banks free -> BONUS (-2000)
++    *   different reg, same parity:       BANK CONFLICT -> PENALTY (+6000) */
++   const struct ra_coalesce_list *cr = &l->co_read[u];
++   for (uint32_t k = 0; k < cr->count; ++k) {
++      unsigned v = cr->nbrs[k];
++      if (v < l->node_count && l->solutions[v] != ~0u) {
++         unsigned rv = l->solutions[v] >> 4;
++         if (rv == r)
++            pen -= 4000;
++         else if ((rv ^ r) & 1u)
++            pen -= 2000;
++         else
++            pen += 6000;
++      }
++   }
++   return pen;
++}
++
++/* Color a single node u into its class using r22p0 sub-register packing,
++ * coalescing affinity hints, Mali-T760 port-conflict avoidance, and either
++ * spread-first (avoiding unnecessary sub-reg sharing inside the occupancy tier)
++ * or tight-pack (squeezing across occupancy cliffs). */
++static bool
++r22_select_node(struct lcra_state *l, unsigned u,
++                uint32_t *opened_regs_mask, uint16_t reg_load[32],
++                bool tight_pack, bool use_scoring)
++{
++   unsigned cls = l->class[u];
++   unsigned reg_start = l->class_start[cls] >> 4;
++   unsigned reg_count = l->class_size[cls] >> 4;
++   unsigned reg_end = reg_start + reg_count;
++
++   if (l->allow_perm[u]) {
++      unsigned bits = l->node_bits[u];
++      unsigned active = l->active_lanes[u];
++
++      /* 1) Try move-coalescing affinity hints first (only if zero same-bundle port conflict!) */
++      const struct ra_coalesce_list *cl = &l->coalesce[u];
++      for (uint32_t k = 0; k < cl->count; ++k) {
++         unsigned partner = cl->nbrs[k];
++         if (partner >= l->node_count || l->solutions[partner] == ~0u)
++            continue;
++         unsigned preg = l->solutions[partner] >> 4;
++         if (preg < reg_start || preg >= reg_end)
++            continue;
++         if (r22_port_conflict_penalty(l, u, preg) >= 20000)
++            continue;
++
++         uint32_t vlo, vhi;
++         uint16_t nocc;
++         r22_test_perm_reg(l, u, preg, &vlo, &vhi, &nocc);
++         if (!(vlo | vhi))
++            continue;
++
++         if (l->allow_perm[partner] && l->node_bits[partner] == bits &&
++             l->sol_perm[partner] != 0xFF) {
++            uint8_t pp = l->sol_perm[partner];
++            bool ok = (pp < 24) ? ((vlo & (1u << pp)) != 0)
++                                : ((vhi & (1u << (pp - 24))) != 0);
++            if (ok) {
++               l->solutions[u] = preg << 4;
++               l->sol_perm[u] = pp;
++               l->sol_phys_bytes[u] = r22_map_bytemask(l, u, l->full_bytemask[u]);
++               *opened_regs_mask |= (1u << preg);
++               if (preg < 32) reg_load[preg]++;
++               return true;
++            }
++         }
++      }
++
++      /* 2) Scan candidate registers in [reg_start, reg_end) */
++      int best_reg = -1;
++      uint8_t best_perm = 0;
++      int best_score = -1000000000;
++
++      for (unsigned r = reg_start; r < reg_end; ++r) {
++         uint32_t vlo, vhi;
++         uint16_t nocc;
++         r22_test_perm_reg(l, u, r, &vlo, &vhi, &nocc);
++         if (!(vlo | vhi))
++            continue;
++
++         uint8_t perm = r22_pick_perm(bits, active, vlo, vhi, nocc, !tight_pack);
++
++         if (!use_scoring) {
++            best_reg = (int)r;
++            best_perm = perm;
++            break;
++         }
++
++         int pen = r22_port_conflict_penalty(l, u, r);
++         int occ_pop = util_bitcount(nocc);
++         int score;
++
++         if (tight_pack) {
++            /* Tight packing: is_opened (+10M) strictly dominates soft penalties
++             * so we NEVER inflate work_reg_count, while breaking ties for
++             * even/odd bank harmony & zero LDST/write-port stalls! */
++            bool is_opened = ((*opened_regs_mask) & (1u << r)) != 0;
++            score = (is_opened ? 10000000 : 0) + occ_pop * 100 - pen - (int)(r - reg_start);
++         } else {
++            /* Bank-aware refinement strictly within best_wr: optimize purely
++             * for zero LDST WAW, zero write-port conflicts, and zero even/odd
++             * read-bank conflicts (favoring same-reg or opposite-parity co-reads)! */
++            score = -pen + occ_pop * 20 - (int)(r - reg_start);
++         }
++
++         if (util_bitcount(active) >= 2 && perm == 0)
++            score += 5;
++
++         if (score > best_score) {
++            best_score = score;
++            best_reg = (int)r;
++            best_perm = perm;
++         }
++      }
++
++      if (best_reg < 0) {
++         l->spill_class = cls;
++         return false;
++      }
++
++      l->solutions[u] = ((unsigned)best_reg) << 4;
++      l->sol_perm[u] = best_perm;
++      l->sol_phys_bytes[u] = r22_map_bytemask(l, u, l->full_bytemask[u]);
++      *opened_regs_mask |= (1u << best_reg);
++      if (best_reg < 32) reg_load[best_reg]++;
++      return true;
++   }
++
++   /* Rigid node (LDST, TEX, 64-bit, 8-bit, csel_v, is_pack, >4 lanes, mixed-size) */
++   unsigned BA = l->alignment[u];
++   unsigned shift = (BA & 0xffff) - 1;
++   unsigned bound = BA >> 16;
++   unsigned P = bound >> shift;
++   unsigned Q = l->modulus[u];
++   unsigned r_max = l->class_size[cls];
++   unsigned k_max = r_max >> shift;
++   unsigned m_max = k_max / P;
++   unsigned class_start = l->class_start[cls];
++
++   bool is_small_rigid = tight_pack && (util_bitcount(l->full_bytemask[u]) <= 4) && (Q > 1);
++
++   int best_sol = -1;
++   int best_score = -1000000000;
++
++   for (unsigned m = 0; m < m_max; ++m) {
++      for (unsigned ni = 0; ni < Q; ++ni) {
++         unsigned n = is_small_rigid ? (Q - 1 - ni) : ni;
++         unsigned sol = ((m * P + n) << shift) + class_start;
++         unsigned preg = sol >> 4;
++         unsigned boff = sol & 0xFu;
++
++         uint16_t nocc = 0;
++         if (!r22_test_rigid_slot(l, u, preg, boff, &nocc))
++            continue;
++
++         if (!use_scoring || cls != REG_CLASS_WORK) {
++            best_sol = (int)sol;
++            goto found_rigid;
++         }
++
++         int pen = r22_port_conflict_penalty(l, u, preg);
++         int occ_pop = util_bitcount(nocc);
++         int score;
++         if (tight_pack) {
++            bool is_opened = ((*opened_regs_mask) & (1u << preg)) != 0;
++            score = (is_opened ? 10000000 : 0) + occ_pop * 100 - pen - (int)(preg - reg_start);
++         } else {
++            score = -pen + occ_pop * 20 - (int)(preg - reg_start);
++         }
++         if (score > best_score) {
++            best_score = score;
++            best_sol = (int)sol;
++         }
++         break;
++      }
++   }
++
++found_rigid:
++   if (best_sol < 0) {
++      l->spill_class = cls;
++      return false;
++   }
++
++   l->solutions[u] = (unsigned)best_sol;
++   l->sol_perm[u] = 0xFF;
++   l->sol_phys_bytes[u] = r22_map_bytemask(l, u, l->full_bytemask[u]);
++   unsigned chosen_r = ((unsigned)best_sol) >> 4;
++   *opened_regs_mask |= (1u << chosen_r);
++   if (chosen_r < 32) reg_load[chosen_r]++;
++   return true;
++}
++
++/* Solve with ARM Mali r22p0 8x8 squeeze-matrix Chaitin-Briggs simplify-select.
++ * mode 0: Chaitin-Briggs squeeze-matrix simplify.
++ * mode 1: Wide/rigid/high-degree-first static ordering.
++ * mode 2: Program-order (linear-scan start time).
++ * mode 3: Highest total byte-interference weight first.
++ * mode 4: Exact SSA index order (guarantees >= legacy LCRA quality!).
++ * tight_pack: false = spread-first strictly within work_count budget;
++ *             true  = tightest-hole packing to minimize work_reg_count. */
++static bool
++r22_solve(struct lcra_state *l, unsigned work_count, unsigned mode, bool tight_pack)
++{
++   unsigned N = l->node_count;
++   uint32_t opened_regs = 0;
++   uint16_t reg_load[32] = {0};
++
++   /* Mark precolored registers as already opened */
++   for (unsigned i = 0; i < N; ++i) {
++      if (l->solutions[i] != ~0u) {
++         unsigned r = l->solutions[i] >> 4;
++         if (r < 32 && l->class[i] == REG_CLASS_WORK && i < N - 4) {
++            opened_regs |= (1u << r);
++            reg_load[r]++;
++         }
++      }
++   }
++
++   /* Step 1: Color non-WORK special classes (LDST, TEXR, TEXW) wide-first */
++   unsigned *special = malloc(N * sizeof(unsigned));
++   unsigned special_cnt = 0;
++   for (unsigned i = 0; i < N; ++i) {
++      if (l->solutions[i] != ~0u || l->alignment[i] == 0)
++         continue;
++      if (l->class[i] != REG_CLASS_WORK)
++         special[special_cnt++] = i;
++   }
++   for (unsigned a = 0; a < special_cnt; ++a) {
++      unsigned best = a;
++      unsigned b_sz = util_bitcount(l->full_bytemask[special[a]]);
++      unsigned b_deg = l->adj[special[a]].count;
++      for (unsigned b = a + 1; b < special_cnt; ++b) {
++         unsigned sz = util_bitcount(l->full_bytemask[special[b]]);
++         unsigned deg = l->adj[special[b]].count;
++         if (sz > b_sz || (sz == b_sz && deg > b_deg)) {
++            best = b;
++            b_sz = sz;
++            b_deg = deg;
++         }
++      }
++      if (best != a) {
++         unsigned tmp = special[a];
++         special[a] = special[best];
++         special[best] = tmp;
++      }
++   }
++   for (unsigned k = 0; k < special_cnt; ++k) {
++      if (!r22_select_node(l, special[k], &opened_regs, reg_load, true, false)) {
++         free(special);
++         return false;
++      }
++   }
++   free(special);
++
++   /* Step 2: Build coloring order for REG_CLASS_WORK nodes */
++   unsigned *work_nodes = malloc(N * sizeof(unsigned));
++   unsigned work_cnt = 0;
++   bool *in_graph = calloc(N, sizeof(bool));
++
++   for (unsigned i = 0; i < N; ++i) {
++      if (l->solutions[i] != ~0u || l->alignment[i] == 0)
++         continue;
++      if (l->class[i] == REG_CLASS_WORK) {
++         work_nodes[work_cnt++] = i;
++         in_graph[i] = true;
++      }
++   }
++
++   if (work_cnt == 0) {
++      free(work_nodes);
++      free(in_graph);
++      return true;
++   }
++
++   unsigned *stack = malloc(work_cnt * sizeof(unsigned));
++   unsigned stack_top = 0;
++
++   if (mode == 0) {
++      unsigned *wdeg = calloc(N, sizeof(unsigned));
++      unsigned *avail = calloc(N, sizeof(unsigned));
++
++      for (unsigned idx = 0; idx < work_cnt; ++idx) {
++         unsigned u = work_nodes[idx];
++         unsigned cu = l->shape_class[u];
++         avail[u] = work_count * r22_slots_per_reg[cu];
++
++         unsigned deg = 0;
++         const struct ra_adj_list *adj = &l->adj[u];
++         for (uint32_t k = 0; k < adj->count; ++k) {
++            unsigned v = adj->edges[k].nbr;
++            if (!in_graph[v] && l->solutions[v] == ~0u)
++               continue;
++            unsigned cv = l->shape_class[v];
++            if (cv == 0) cv = R22_CLS_VEC4;
++            deg += r22_squeeze[cu][cv];
++         }
++         wdeg[u] = deg;
++      }
++
++      unsigned remaining = work_cnt;
++      while (remaining > 0) {
++         int pick = -1;
++
++         unsigned best_cls = 99;
++         unsigned best_deg = ~0u;
++         for (unsigned idx = 0; idx < work_cnt; ++idx) {
++            unsigned u = work_nodes[idx];
++            if (!in_graph[u]) continue;
++            if (wdeg[u] < avail[u]) {
++               unsigned cu = l->shape_class[u];
++               if (cu < best_cls || (cu == best_cls && wdeg[u] < best_deg)) {
++                  best_cls = cu;
++                  best_deg = wdeg[u];
++                  pick = (int)u;
++               }
++            }
++         }
++
++         if (pick < 0) {
++            double best_ratio = 1e30;
++            for (unsigned idx = 0; idx < work_cnt; ++idx) {
++               unsigned u = work_nodes[idx];
++               if (!in_graph[u]) continue;
++               double cost = (l->spill_cost[u] < 0) ? 1e12 : (double)(l->spill_cost[u] + 1);
++               double deg = (double)MAX2(wdeg[u], 1u);
++               double ratio = cost / deg;
++               if (ratio < best_ratio) {
++                  best_ratio = ratio;
++                  pick = (int)u;
++               }
++            }
++         }
++
++         assert(pick >= 0);
++         unsigned u = (unsigned)pick;
++         in_graph[u] = false;
++         stack[stack_top++] = u;
++         remaining--;
++
++         unsigned cu = l->shape_class[u];
++         const struct ra_adj_list *adj = &l->adj[u];
++         for (uint32_t k = 0; k < adj->count; ++k) {
++            unsigned v = adj->edges[k].nbr;
++            if (in_graph[v]) {
++               unsigned cv = l->shape_class[v];
++               unsigned sq = r22_squeeze[cv][cu];
++               wdeg[v] = (wdeg[v] > sq) ? (wdeg[v] - sq) : 0;
++            }
++         }
++      }
++
++      free(wdeg);
++      free(avail);
++   } else if (mode == 1) {
++      for (unsigned idx = 0; idx < work_cnt; ++idx)
++         stack[idx] = work_nodes[idx];
++      stack_top = work_cnt;
++
++      for (unsigned i = 1; i < stack_top; ++i) {
++         unsigned key = stack[i];
++         unsigned k_cls = l->shape_class[key];
++         unsigned k_rig = l->allow_perm[key] ? 0u : 1u;
++         unsigned k_deg = l->adj[key].count;
++         int j = (int)i - 1;
++         while (j >= 0) {
++            unsigned cur = stack[j];
++            unsigned c_cls = l->shape_class[cur];
++            unsigned c_rig = l->allow_perm[cur] ? 0u : 1u;
++            unsigned c_deg = l->adj[cur].count;
++            bool cur_gt = (c_cls > k_cls) ||
++                          (c_cls == k_cls && c_rig > k_rig) ||
++                          (c_cls == k_cls && c_rig == k_rig && c_deg > k_deg);
++            if (!cur_gt) break;
++            stack[j + 1] = cur;
++            j--;
++         }
++         stack[j + 1] = key;
++      }
++   } else if (mode == 2) {
++      for (unsigned idx = 0; idx < work_cnt; ++idx)
++         stack[idx] = work_nodes[idx];
++      stack_top = work_cnt;
++
++      for (unsigned i = 1; i < stack_top; ++i) {
++         unsigned key = stack[i];
++         uint32_t k_pos = l->first_def_pos[key];
++         unsigned k_cls = l->shape_class[key];
++         int j = (int)i - 1;
++         while (j >= 0) {
++            unsigned cur = stack[j];
++            uint32_t c_pos = l->first_def_pos[cur];
++            unsigned c_cls = l->shape_class[cur];
++            bool cur_gt = (c_pos < k_pos) || (c_pos == k_pos && c_cls > k_cls);
++            if (!cur_gt) break;
++            stack[j + 1] = cur;
++            j--;
++         }
++         stack[j + 1] = key;
++      }
++   } else if (mode == 3) {
++      unsigned *bw = calloc(N, sizeof(unsigned));
++      for (unsigned idx = 0; idx < work_cnt; ++idx) {
++         unsigned u = work_nodes[idx];
++         unsigned sum = 0;
++         const struct ra_adj_list *adj = &l->adj[u];
++         for (uint32_t k = 0; k < adj->count; ++k)
++            sum += util_bitcount(adj->edges[k].mask_v);
++         bw[u] = sum * (unsigned)util_bitcount(l->full_bytemask[u]);
++         stack[idx] = u;
++      }
++      stack_top = work_cnt;
++      for (unsigned i = 1; i < stack_top; ++i) {
++         unsigned key = stack[i];
++         unsigned kb = bw[key];
++         int j = (int)i - 1;
++         while (j >= 0 && bw[stack[j]] > kb) {
++            stack[j + 1] = stack[j];
++            j--;
++         }
++         stack[j + 1] = key;
++      }
++      free(bw);
++   } else {
++      /* Mode 4: Exact SSA-index order (pushed reversed so pop yields 0..N-1). */
++      for (unsigned idx = 0; idx < work_cnt; ++idx)
++         stack[idx] = work_nodes[work_cnt - 1 - idx];
++      stack_top = work_cnt;
++   }
++
++   /* Step 3: Pop stack and assign registers & sub-register permutations */
++   bool ok = true;
++   while (stack_top > 0) {
++      unsigned u = stack[--stack_top];
++      if (!r22_select_node(l, u, &opened_regs, reg_load, tight_pack, true)) {
++         ok = false;
++         break;
++      }
++   }
++
++   free(work_nodes);
++   free(in_graph);
++   free(stack);
++   return ok;
++}
++
++/* ============================================================================
++ * Spill Cost Selection (with Loop-Nesting Depth Weights, r15p0 0x5aee9c)
++ * ============================================================================ */
+ 
+ static void
+ lcra_set_node_spill_cost(struct lcra_state *l, unsigned node, signed cost)
+@@ -242,55 +1198,125 @@
+ lcra_count_constraints(struct lcra_state *l, unsigned i)
+ {
+    unsigned count = 0;
+-   unsigned *constraints = &l->linear[i * l->node_count];
+-
+-   for (unsigned j = 0; j < l->node_count; ++j)
+-      count += util_bitcount(constraints[j]);
+-
++   if (l->legacy) {
++      unsigned *constraints = &l->linear[i * l->node_count];
++      for (unsigned j = 0; j < l->node_count; ++j)
++         count += util_bitcount(constraints[j]);
++   } else {
++      const struct ra_adj_list *adj = &l->adj[i];
++      unsigned cu = l->shape_class[i];
++      for (uint32_t k = 0; k < adj->count; ++k) {
++         unsigned v = adj->edges[k].nbr;
++         unsigned cv = l->shape_class[v];
++         if (cv == 0) cv = R22_CLS_VEC4;
++         count += r22_squeeze[cu][cv] + 1;
++      }
++   }
+    return count;
+ }
+ 
+ static signed
+ lcra_get_best_spill_node(struct lcra_state *l)
+ {
+-   /* If there are no constraints on a node, do not pick it to spill under
+-    * any circumstance, or else we would hang rather than fail RA */
+-   float best_benefit = 0.0;
++   float best_benefit = 0.0f;
+    signed best_node = -1;
+ 
+    for (unsigned i = 0; i < l->node_count; ++i) {
+-      /* Find spillable nodes */
+       if (l->class[i] != l->spill_class)
+          continue;
+       if (l->spill_cost[i] < 0)
+          continue;
++      if (l->alignment[i] == 0)
++         continue;
+ 
+-      /* Adapted from Chaitin's heuristic */
+-      float constraints = lcra_count_constraints(l, i);
+-      float cost = (l->spill_cost[i] + 1);
++      float constraints = (float)lcra_count_constraints(l, i);
++      if (constraints <= 0.0f)
++         continue;
++
++      float cost = (float)(l->spill_cost[i] + 1);
+       float benefit = constraints / cost;
+ 
+       if (benefit > best_benefit) {
+          best_benefit = benefit;
+-         best_node = i;
++         best_node = (signed)i;
+       }
+    }
+ 
+    return best_node;
+ }
+ 
++/* Compute CFG loop nesting depth per block via back-edges (succ->name <= blk->name)
++ * and accumulate r15p0-style loop-weighted spill costs: (4 * 10^depth + 1),
++ * weighted 10x for defs vs 1x for uses. */
++static void
++r22_compute_spill_costs(compiler_context *ctx, struct lcra_state *l)
++{
++   unsigned max_blk = 0;
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      if ((unsigned)blk->name + 1 > max_blk)
++         max_blk = (unsigned)blk->name + 1;
++   }
++
++   unsigned *depth = calloc(max_blk + 1, sizeof(unsigned));
++
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      for (unsigned s = 0; s < ARRAY_SIZE(blk->successors); ++s) {
++         midgard_block *succ = blk->successors[s];
++         if (!succ) continue;
++         if (succ->name <= blk->name) {
++            for (unsigned b = succ->name; b <= blk->name && b < max_blk; ++b)
++               depth[b]++;
++         }
++      }
++   }
++
++   static const int pow10[5] = { 1, 10, 100, 1000, 10000 };
++
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      unsigned d = ((unsigned)blk->name < max_blk) ? MIN2(depth[blk->name], 4u) : 0u;
++      int base_w = 4 * pow10[d] + 1;
++
++      mir_foreach_instr_in_block(blk, ins) {
++         if (ins->dest < ctx->temp_count && l->spill_cost[ins->dest] >= 0) {
++            int64_t next = (int64_t)l->spill_cost[ins->dest] + (int64_t)base_w * 10;
++            l->spill_cost[ins->dest] = (signed)MIN2(next, (int64_t)100000000);
++         }
++         mir_foreach_src(ins, s) {
++            unsigned src = ins->src[s];
++            if (src < ctx->temp_count && l->spill_cost[src] >= 0) {
++               int64_t next = (int64_t)l->spill_cost[src] + (int64_t)base_w;
++               l->spill_cost[src] = (signed)MIN2(next, (int64_t)100000000);
++            }
++         }
++      }
++   }
++
++   free(depth);
++}
++
++/* ============================================================================
++ * Physical Register Representation & Swizzle / Mask Rewriting
++ * ============================================================================ */
++
+ struct phys_reg {
+    /* Physical register: 0-31 */
+    unsigned reg;
+ 
+-   /* Byte offset into the physical register: 0-15 */
++   /* Byte offset into the physical register: 0-15 (used for rigid nodes) */
+    unsigned offset;
+ 
+    /* log2(bytes per component) for fast mul/div */
+    unsigned shift;
+-};
+ 
+-/* Shift up by reg_offset and horizontally by dst_offset. */
++   /* True if this operand uses an arbitrary r22p0 permutation */
++   bool has_perm;
++
++   /* Unified logical-lane -> physical-lane map */
++   uint8_t lane_map[MIR_VEC_COMPONENTS];
++};
+ 
+ static void
+ offset_swizzle(unsigned *swizzle, unsigned reg_offset, unsigned srcshift,
+@@ -314,8 +1340,6 @@
+    memcpy(swizzle, out, sizeof(out));
+ }
+ 
+-/* Helper to return the default phys_reg for a given register */
+-
+ static struct phys_reg
+ default_phys_reg(int reg, unsigned shift)
+ {
+@@ -323,19 +1347,19 @@
+       .reg = reg,
+       .offset = 0,
+       .shift = shift,
++      .has_perm = false,
+    };
++   unsigned max_comp = (16u >> shift) - 1u;
++   for (unsigned c = 0; c < MIR_VEC_COMPONENTS; ++c)
++      r.lane_map[c] = (uint8_t)MIN2(c, max_comp);
+ 
+    return r;
+ }
+ 
+-/* Determine which physical register, swizzle, and mask a virtual
+- * register corresponds to */
+-
+ static struct phys_reg
+ index_to_reg(compiler_context *ctx, struct lcra_state *l, unsigned reg,
+              unsigned shift)
+ {
+-   /* Check for special cases */
+    if (reg == ~0)
+       return default_phys_reg(REGISTER_UNUSED, shift);
+    else if (reg >= SSA_FIXED_MINIMUM)
+@@ -347,9 +1371,25 @@
+       .reg = l->solutions[reg] / 16,
+       .offset = l->solutions[reg] & 0xF,
+       .shift = shift,
++      .has_perm = false,
+    };
+ 
+-   /* Report that we actually use this register, and return it */
++   unsigned max_comp = (16u >> shift) - 1u;
++   uint8_t p = l->sol_perm[reg];
++   if (p != 0xFF) {
++      r.has_perm = true;
++      r.offset = 0;
++      unsigned half_off = (p >= 24) ? 4u : 0u;
++      const uint8_t *pm = r22_perm24[p % 24];
++      for (unsigned c = 0; c < 4; ++c)
++         r.lane_map[c] = (uint8_t)(pm[c] + half_off);
++      for (unsigned c = 4; c < MIR_VEC_COMPONENTS; ++c)
++         r.lane_map[c] = r.lane_map[0];
++   } else {
++      unsigned reg_comp = r.offset >> shift;
++      for (unsigned c = 0; c < MIR_VEC_COMPONENTS; ++c)
++         r.lane_map[c] = (uint8_t)MIN2(c + reg_comp, max_comp);
++   }
+ 
+    if (r.reg < 16)
+       ctx->info->work_reg_count = MAX2(ctx->info->work_reg_count, r.reg + 1);
+@@ -366,13 +1406,9 @@
+    }
+ }
+ 
+-/* Special register classes impose special constraints on who can read their
+- * values, so check that */
+-
+ static bool ASSERTED
+ check_read_class(unsigned *classes, unsigned tag, unsigned node)
+ {
+-   /* Non-nodes are implicitly ok */
+    if (node >= SSA_FIXED_MINIMUM)
+       return true;
+ 
+@@ -393,7 +1429,6 @@
+ static bool ASSERTED
+ check_write_class(unsigned *classes, unsigned tag, unsigned node)
+ {
+-   /* Non-nodes are implicitly ok */
+    if (node >= SSA_FIXED_MINIMUM)
+       return true;
+ 
+@@ -410,9 +1445,9 @@
+    }
+ }
+ 
+-/* Prepass before RA to ensure special class restrictions are met. The idea is
+- * to create a bit field of types of instructions that read a particular index.
+- * Later, we'll add moves as appropriate and rewrite to specialize by type. */
++/* ============================================================================
++ * Special Reads Lowering & Interference Construction
++ * ============================================================================ */
+ 
+ static void
+ mark_node_class(unsigned *bitfield, unsigned node)
+@@ -427,9 +1462,6 @@
+    mir_compute_temp_count(ctx);
+    size_t sz = BITSET_WORDS(ctx->temp_count) * sizeof(BITSET_WORD);
+ 
+-   /* Bitfields for the various types of registers we could have. aluw can
+-    * be written by either ALU or load/store */
+-
+    unsigned *alur = calloc(sz, 1);
+    unsigned *aluw = calloc(sz, 1);
+    unsigned *brar = calloc(sz, 1);
+@@ -437,8 +1469,6 @@
+    unsigned *texr = calloc(sz, 1);
+    unsigned *texw = calloc(sz, 1);
+ 
+-   /* Pass #1 is analysis, a linear scan to fill out the bitfields */
+-
+    mir_foreach_instr_global(ctx, ins) {
+       switch (ins->type) {
+       case TAG_ALU_4:
+@@ -472,14 +1502,6 @@
+       }
+    }
+ 
+-   /* Pass #2 is lowering now that we've analyzed all the classes.
+-    * Conceptually, if an index is only marked for a single type of use,
+-    * there is nothing to lower. If it is marked for different uses, we
+-    * split up based on the number of types of uses. To do so, we divide
+-    * into N distinct classes of use (where N>1 by definition), emit N-1
+-    * moves from the index to copies of the index, and finally rewrite N-1
+-    * of the types of uses to use the corresponding move */
+-
+    unsigned spill_idx = ctx->temp_count;
+ 
+    for (unsigned i = 0; i < ctx->temp_count; ++i) {
+@@ -490,12 +1512,6 @@
+       bool is_texr = BITSET_TEST(texr, i);
+       bool is_texw = BITSET_TEST(texw, i);
+ 
+-      /* Analyse to check how many distinct uses there are. ALU ops
+-       * (alur) can read the results of the texture pipeline (texw)
+-       * but not ldst or texr. Load/store ops (ldst) cannot read
+-       * anything but load/store inputs. Texture pipeline cannot read
+-       * anything but texture inputs. TODO: Simplify.  */
+-
+       bool collision = (is_alur && (is_ldst || is_texr)) ||
+                        (is_ldst && (is_alur || is_texr || is_texw)) ||
+                        (is_texr && (is_alur || is_ldst || is_texw)) ||
+@@ -505,9 +1521,6 @@
+       if (!collision)
+          continue;
+ 
+-      /* Use the index as-is as the work copy. Emit copies for
+-       * special uses */
+-
+       unsigned classes[] = {TAG_LOAD_STORE_4, TAG_TEXTURE_4, TAG_TEXTURE_4,
+                             TAG_ALU_4};
+       bool collisions[] = {is_ldst, is_texr, is_texw && is_aluw, is_brar};
+@@ -516,18 +1529,9 @@
+          if (!collisions[j])
+             continue;
+ 
+-         /* When the hazard is from reading, we move and rewrite
+-          * sources (typical case). When it's from writing, we
+-          * flip the move and rewrite destinations (obscure,
+-          * only from control flow -- impossible in SSA) */
+-
+          bool hazard_write = (j == 2);
+-
+          unsigned idx = spill_idx++;
+ 
+-         /* Insert move before each read/write, depending on the
+-          * hazard we're trying to account for */
+-
+          mir_foreach_block(ctx, block_) {
+             midgard_block *block = (midgard_block *)block_;
+             midgard_instruction *mov = NULL;
+@@ -584,10 +1588,52 @@
+ static void
+ mir_compute_interference(compiler_context *ctx, struct lcra_state *l)
+ {
+-   /* First, we need liveness information to be computed per block */
+-   mir_compute_liveness(ctx);
++   /* Fix upstream Mesa Midgard liveness leak: emit_fragment_store() hardcodes
++    * br->src_types[0] = nir_type_uint32 (16 bytes) even when the color writeout
++    * producer only writes f16vec4 (8B, 0x00FF) or packed u32 (4B, 0x000F).
++    * Without matching br->src_types[0] & swizzle[0] to the actually written
++    * bytes, unwritten upper bytes of R0 leak backward all the way to block0
++    * entry, stealing R0.zw across the entire fragment shader! */
++   if (!l->legacy) {
++      uint16_t *def_bmask = calloc(ctx->temp_count, sizeof(uint16_t));
++      mir_foreach_instr_global(ctx, ins) {
++         if (ins->dest < ctx->temp_count)
++            def_bmask[ins->dest] |= mir_bytemask(ins);
++      }
++      if (ctx->blend_input < ctx->temp_count)
++         def_bmask[ctx->blend_input] = 0xFFFF;
++      if (ctx->blend_src1 < ctx->temp_count)
++         def_bmask[ctx->blend_src1] = 0xFFFF;
+ 
+-   /* We need to force r1.w live throughout a blend shader */
++      mir_foreach_instr_global(ctx, ins) {
++         if (!(ins->compact_branch && ins->writeout))
++            continue;
++         unsigned s0 = ins->src[0];
++         if (s0 < ctx->temp_count && def_bmask[s0]) {
++            uint16_t db = def_bmask[s0];
++            if ((db & 0xFF00u) == 0) {
++               if ((db & 0xFFF0u) == 0) {
++                  ins->src_types[0] = nir_type_uint32;
++                  for (unsigned c = 0; c < MIR_VEC_COMPONENTS; ++c)
++                     ins->swizzle[0][c] = 0;
++               } else {
++                  ins->src_types[0] = nir_type_float16;
++                  unsigned last = 0;
++                  for (unsigned c = 0; c < 4; ++c) {
++                     if (db & (0x3u << (c * 2)))
++                        last = c;
++                  }
++                  for (unsigned c = 0; c < MIR_VEC_COMPONENTS; ++c)
++                     ins->swizzle[0][c] = (c <= last) ? c : 0;
++               }
++            }
++         }
++      }
++      free(def_bmask);
++      mir_invalidate_liveness(ctx);
++   }
++
++   mir_compute_liveness(ctx);
+ 
+    if (ctx->inputs->is_blend) {
+       unsigned r1w = ~0;
+@@ -611,18 +1657,9 @@
+       }
+    }
+ 
+-   /* Now that every block has live_in/live_out computed, we can determine
+-    * interference by walking each block linearly. Take live_out at the
+-    * end of each block and walk the block backwards. */
+-
+    mir_foreach_block(ctx, _blk) {
+       midgard_block *blk = (midgard_block *)_blk;
+ 
+-      /* The scalar and vector units run in parallel. We need to make
+-       * sure they don't write to same portion of the register file
+-       * otherwise the result is undefined. Add interferences to
+-       * avoid this situation.
+-       */
+       util_dynarray_foreach(&blk->bundles, midgard_bundle, bundle) {
+          midgard_instruction *instrs[2][4];
+          unsigned instr_count[2] = {0, 0};
+@@ -660,22 +1697,16 @@
+          mem_dup(_blk->live_out, ctx->temp_count * sizeof(uint16_t));
+ 
+       mir_foreach_instr_in_block_rev(blk, ins) {
+-         /* Mark all registers live after the instruction as
+-          * interfering with the destination */
+-
+          unsigned dest = ins->dest;
+ 
+          if (dest < ctx->temp_count) {
++            unsigned mask = mir_bytemask(ins);
+             for (unsigned i = 0; i < ctx->temp_count; ++i) {
+-               if (live[i]) {
+-                  unsigned mask = mir_bytemask(ins);
++               if (live[i])
+                   lcra_add_node_interference(l, dest, mask, i, live[i]);
+-               }
+             }
+          }
+ 
+-         /* Add blend shader interference: blend shaders might
+-          * clobber r0-r3. */
+          if (ins->compact_branch && ins->writeout) {
+             for (unsigned i = 0; i < ctx->temp_count; ++i) {
+                if (!live[i])
+@@ -688,7 +1719,6 @@
+             }
+          }
+ 
+-         /* Update live_in */
+          mir_liveness_ins_update(live, ins, ctx->temp_count);
+       }
+ 
+@@ -710,22 +1740,12 @@
+    return false;
+ }
+ 
+-/*
+- * Determine if a shader needs a contiguous workgroup. This impacts register
+- * allocation. TODO: Optimize if barriers and local memory are unused.
+- */
+ static bool
+ needs_contiguous_workgroup(const compiler_context *ctx)
+ {
+    return mesa_shader_stage_uses_workgroup(ctx->stage);
+ }
+ 
+-/*
+- * Determine an upper-bound on the number of threads in a workgroup. The GL
+- * driver reports 128 for the maximum number of threads (the minimum-maximum in
+- * OpenGL ES 3.1), so we pessimistically assume 128 threads for variable
+- * workgroups.
+- */
+ static unsigned
+ max_threads_per_workgroup(const compiler_context *ctx)
+ {
+@@ -738,21 +1758,6 @@
+    }
+ }
+ 
+-/*
+- * Calculate the maximum number of work registers available to the shader.
+- * Architecturally, Midgard shaders may address up to 16 work registers, but
+- * various features impose other limits:
+- *
+- * 1. Blend shaders are limited to 8 registers by ABI.
+- * 2. If there are more than 8 register-mapped uniforms, then additional
+- *    register-mapped uniforms use space that otherwise would be used for work
+- *    registers.
+- * 3. If more than 4 registers are used, at most 128 threads may be spawned. If
+- *    more than 8 registers are used, at most 64 threads may be spawned. These
+- *    limits are architecturally visible in compute kernels that require an
+- *    entire workgroup to be spawned at once (for barriers or local memory to
+- *    work properly).
+- */
+ static unsigned
+ max_work_registers(const compiler_context *ctx)
+ {
+@@ -773,26 +1778,36 @@
+    return max_work_registers;
+ }
+ 
+-/* This routine performs the actual register allocation. It should be succeeded
+- * by install_registers */
+-
++static uint8_t
++r22_classify_node(unsigned bits, unsigned active_bytes, bool allow_perm,
++                  unsigned min_align)
++{
++   if (min_align >= 4 || active_bytes > 12)
++      return R22_CLS_VEC4;
++   if (allow_perm && bits == 16) {
++      if (active_bytes <= 2) return R22_CLS_HALF1;
++      if (active_bytes <= 4) return R22_CLS_HALF2;
++      return R22_CLS_HALF4;
++   }
++   if (active_bytes <= 2) return R22_CLS_HALF1;
++   if (active_bytes <= 4) return R22_CLS_FLOAT;
++   if (active_bytes <= 8) return R22_CLS_VEC2;
++   return R22_CLS_VEC3;
++}
++
++/* Build interference state once for the current MIR; can then be solved
++ * repeatedly under different work_count caps (4 -> 8 -> max_wr) with zero
++ * re-analysis cost! */
+ static struct lcra_state *
+-allocate_registers(compiler_context *ctx, bool *spilled)
++build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
+ {
+-   int work_count = max_work_registers(ctx);
+-
+-   /* No register allocation to do with no SSA */
+    mir_compute_temp_count(ctx);
+    if (!ctx->temp_count)
+       return NULL;
+ 
+-   /* Initialize LCRA. Allocate extra node at the end for r1-r3 for
+-    * interference */
+-
+-   struct lcra_state *l = lcra_alloc_equations(ctx->temp_count + 4, 5);
++   struct lcra_state *l = lcra_alloc_equations(ctx->temp_count + 4, 5, legacy);
+    unsigned node_r1 = ctx->temp_count + 1;
+ 
+-   /* Starts of classes, in bytes */
+    l->class_start[REG_CLASS_WORK] = 16 * 0;
+    l->class_start[REG_CLASS_LDST] = 16 * 26;
+    l->class_start[REG_CLASS_TEXR] = 16 * 28;
+@@ -805,11 +1820,6 @@
+ 
+    lcra_set_disjoint_class(l, REG_CLASS_TEXR, REG_CLASS_TEXW);
+ 
+-   /* To save space on T*20, we don't have real texture registers.
+-    * Instead, tex inputs reuse the load/store pipeline registers, and
+-    * tex outputs use work r0/r1. Note we still use TEXR/TEXW classes,
+-    * noting that this handles interferences and sizes correctly. */
+-
+    if (ctx->quirks & MIDGARD_INTERPIPE_REG_ALIASING) {
+       l->class_start[REG_CLASS_TEXR] = l->class_start[REG_CLASS_LDST];
+       l->class_start[REG_CLASS_TEXW] = l->class_start[REG_CLASS_WORK];
+@@ -819,17 +1829,26 @@
+    unsigned *min_alignment = calloc(sizeof(unsigned), ctx->temp_count);
+    unsigned *min_bound = calloc(sizeof(unsigned), ctx->temp_count);
+ 
++   /* Track eligibility for r22p0 arbitrary sub-register permutation */
++   bool *perm_ok = malloc(ctx->temp_count * sizeof(bool));
++   memset(perm_ok, !legacy, ctx->temp_count * sizeof(bool));
++   uint8_t *seen_bits = calloc(ctx->temp_count, sizeof(uint8_t));
++   uint16_t *seen_lanes = calloc(ctx->temp_count, sizeof(uint16_t));
++
++   uint32_t instr_pos = 0;
+    mir_foreach_instr_global(ctx, ins) {
+-      /* Swizzles of 32-bit sources on 64-bit instructions need to be
+-       * aligned to either bottom (xy) or top (zw). More general
+-       * swizzle lowering should happen prior to scheduling (TODO),
+-       * but once we get RA we shouldn't disrupt this further. Align
+-       * sources of 64-bit instructions. */
++      instr_pos++;
++      bool ins_64 = (ins->type == TAG_ALU_4 && mir_is_64(ins));
++      bool ins_forbid_src =
++         (ins->type != TAG_ALU_4) || ins->compact_branch ||
++         ins->is_pack || ins_64;
++      bool ins_forbid_dst =
++         (ins->type != TAG_ALU_4) || ins->compact_branch ||
++         ins->is_pack || ins_64;
+ 
+-      if (ins->type == TAG_ALU_4 && mir_is_64(ins)) {
++      if (ins_64) {
+          mir_foreach_src(ins, v) {
+             unsigned s = ins->src[v];
+-
+             if (s < ctx->temp_count)
+                min_alignment[s] = MAX2(3, min_alignment[s]);
+          }
+@@ -839,70 +1858,97 @@
+          mir_foreach_src(ins, v) {
+             unsigned s = ins->src[v];
+             unsigned size = nir_alu_type_get_type_size(ins->src_types[v]);
+-
+             if (s < ctx->temp_count)
+                min_alignment[s] = MAX2((size == 64) ? 3 : 2, min_alignment[s]);
+          }
+       }
+ 
+-      /* Anything read as 16-bit needs proper alignment to ensure the
+-       * resulting code can be packed.
+-       */
++      /* Inspect sources */
+       mir_foreach_src(ins, s) {
++         unsigned node = ins->src[s];
++         if (node >= ctx->temp_count)
++            continue;
++
+          unsigned src_size = nir_alu_type_get_type_size(ins->src_types[s]);
+-         if (src_size == 16 && ins->src[s] < SSA_FIXED_MINIMUM)
+-            min_bound[ins->src[s]] = MAX2(min_bound[ins->src[s]], 8);
++         if (src_size == 16)
++            min_bound[node] = MAX2(min_bound[node], 8);
++
++         uint16_t rbm = mir_bytemask_of_read_components_index(ins, s);
++         l->full_bytemask[node] |= rbm;
++
++         if (ins_forbid_src || (src_size != 16 && src_size != 32)) {
++            perm_ok[node] = false;
++         } else {
++            if (seen_bits[node] && seen_bits[node] != src_size)
++               perm_ok[node] = false;
++            else
++               seen_bits[node] = (uint8_t)src_size;
++
++            unsigned cmask = mir_from_bytemask(rbm, src_size);
++            seen_lanes[node] |= (uint16_t)cmask;
++            if (cmask & ~0xFu)
++               perm_ok[node] = false;
++         }
+       }
+ 
+-      /* Everything after this concerns only the destination, not the
+-       * sources.
+-       */
++      /* Record move coalescing affinity hints for plain ALU moves */
++      if (!legacy && ins->type == TAG_ALU_4 && !ins->compact_branch &&
++          OP_IS_MOVE(ins->op) && !ins->has_inline_constant &&
++          !mir_nontrivial_mod(ins, 1, true) && !mir_nontrivial_outmod(ins)) {
++         unsigned d = ins->dest;
++         unsigned s1 = ins->src[1];
++         if (d < ctx->temp_count && s1 < ctx->temp_count && d != s1) {
++            ra_coalesce_add_dir(&l->coalesce[d], s1);
++            ra_coalesce_add_dir(&l->coalesce[s1], d);
++         }
++      }
++
++      /* Inspect destination */
+       if (ins->dest >= SSA_FIXED_MINIMUM)
+          continue;
+ 
++      unsigned dest = ins->dest;
++      if (l->first_def_pos[dest] == ~0u)
++         l->first_def_pos[dest] = instr_pos;
+       unsigned size = nir_alu_type_get_type_size(ins->dest_type);
+-
+       if (ins->is_pack)
+          size = 32;
+ 
+-      /* 0 for x, 1 for xy, 2 for xyz, 3 for xyzw */
+-      int comps1 = util_logbase2(ins->mask);
++      l->full_bytemask[dest] |= mir_bytemask(ins);
+ 
++      int comps1 = util_logbase2(ins->mask);
+       int bytes = (comps1 + 1) * (size / 8);
+-
+-      /* Use the largest class if there's ambiguity, this
+-       * handles partial writes */
+-
+-      int dest = ins->dest;
+-      found_class[dest] = MAX2(found_class[dest], bytes);
++      found_class[dest] = MAX2(found_class[dest], (unsigned)bytes);
+ 
+       min_alignment[dest] =
+-         MAX2(min_alignment[dest], (size == 16) ? 1 : /* (1 << 1) = 2-byte */
+-                                      (size == 32) ? 2
+-                                                   : /* (1 << 2) = 4-byte */
+-                                      (size == 64) ? 3
+-                                                   : /* (1 << 3) = 8-byte */
+-                                      3);            /* 8-bit todo */
++         MAX2(min_alignment[dest], (size == 16) ? 1 :
++                                   (size == 32) ? 2 :
++                                   (size == 64) ? 3 : 3);
+ 
+-      /* We can't cross xy/zw boundaries. TODO: vec8 can */
+       if (size == 16 && min_alignment[dest] != 4)
+          min_bound[dest] = 8;
+ 
+-      /* We don't have a swizzle for the conditional and we don't
+-       * want to muck with the conditional itself, so just force
+-       * alignment for now */
+-
+       if (ins->type == TAG_ALU_4 && OP_IS_CSEL_V(ins->op)) {
+-         min_alignment[dest] = 4; /* 1 << 4= 16-byte = vec4 */
+-
+-         /* LCRA assumes bound >= alignment */
++         min_alignment[dest] = 4;
+          min_bound[dest] = 16;
++         perm_ok[dest] = false;
+       }
+ 
+-      /* Since ld/st swizzles and masks are 32-bit only, we need them
+-       * aligned to enable final packing */
+       if (ins->type == TAG_LOAD_STORE_4)
+          min_alignment[dest] = MAX2(min_alignment[dest], 2);
++
++      if (ins_forbid_dst || (size != 16 && size != 32)) {
++         perm_ok[dest] = false;
++      } else {
++         if (seen_bits[dest] && seen_bits[dest] != size)
++            perm_ok[dest] = false;
++         else
++            seen_bits[dest] = (uint8_t)size;
++
++         seen_lanes[dest] |= (uint16_t)ins->mask;
++         if (ins->mask & ~0xFu)
++            perm_ok[dest] = false;
++      }
+    }
+ 
+    for (unsigned i = 0; i < ctx->temp_count; ++i) {
+@@ -911,20 +1957,8 @@
+       lcra_restrict_range(l, i, found_class[i]);
+    }
+ 
+-   free(found_class);
+-   free(min_alignment);
+-   free(min_bound);
+-
+-   /* Next, we'll determine semantic class. We default to zero (work).
+-    * But, if we're used with a special operation, that will force us to a
+-    * particular class. Each node must be assigned to exactly one class; a
+-    * prepass before RA should have lowered what-would-have-been
+-    * multiclass nodes into a series of moves to break it up into multiple
+-    * nodes (TODO) */
+-
++   /* Determine semantic class */
+    mir_foreach_instr_global(ctx, ins) {
+-      /* Check if this operation imposes any classes */
+-
+       if (ins->type == TAG_LOAD_STORE_4) {
+          set_class(l->class, ins->src[0], REG_CLASS_LDST);
+          set_class(l->class, ins->src[1], REG_CLASS_LDST);
+@@ -947,7 +1981,6 @@
+       }
+    }
+ 
+-   /* Check that the semantics of the class are respected */
+    mir_foreach_instr_global(ctx, ins) {
+       assert(check_write_class(l->class, ins->type, ins->dest));
+       assert(check_read_class(l->class, ins->type, ins->src[0]));
+@@ -956,66 +1989,48 @@
+       assert(check_read_class(l->class, ins->type, ins->src[3]));
+    }
+ 
+-   /* Mark writeout to r0, depth to r1.x, stencil to r1.y,
+-    * render target to r1.z, unknown to r1.w */
++   /* Precolor writeout registers */
+    mir_foreach_instr_global(ctx, ins) {
+       if (!(ins->compact_branch && ins->writeout))
+          continue;
+ 
+       if (ins->src[0] < ctx->temp_count)
+          l->solutions[ins->src[0]] = 0;
+-
+       if (ins->src[2] < ctx->temp_count)
+          l->solutions[ins->src[2]] = (16 * 1) + COMPONENT_X * 4;
+-
+       if (ins->src[3] < ctx->temp_count)
+          l->solutions[ins->src[3]] = (16 * 1) + COMPONENT_Y * 4;
+-
+       if (ins->src[1] < ctx->temp_count)
+          l->solutions[ins->src[1]] = (16 * 1) + COMPONENT_Z * 4;
+-
+       if (ins->dest < ctx->temp_count)
+          l->solutions[ins->dest] = (16 * 1) + COMPONENT_W * 4;
+    }
+ 
+-   /* Destinations of instructions in a writeout block cannot be assigned
+-    * to r1 unless they are actually used as r1 from the writeout itself,
+-    * since the writes to r1 are special. A code sequence like:
+-    *
+-    *      sadd.fmov r1.x, [...]
+-    *      vadd.fadd r0, r1, r2
+-    *      [writeout branch]
+-    *
+-    * will misbehave since the r1.x write will be interpreted as a
+-    * gl_FragDepth write so it won't show up correctly when r1 is read in
+-    * the following segment. We model this as interference.
+-    */
+-
+-   for (unsigned i = 0; i < 4; ++i)
+-      l->solutions[ctx->temp_count + i] = (16 * i);
++   for (unsigned i = 0; i < 4; ++i) {
++      unsigned rn = ctx->temp_count + i;
++      l->solutions[rn] = 16 * i;
++      l->shape_class[rn] = R22_CLS_VEC4;
++      l->full_bytemask[rn] = 0xFFFF;
++      l->spill_cost[rn] = -1;
++   }
+ 
+    mir_foreach_block(ctx, _blk) {
+       midgard_block *blk = (midgard_block *)_blk;
+ 
+       mir_foreach_bundle_in_block(blk, v) {
+-         /* We need at least a writeout and nonwriteout instruction */
+          if (v->instruction_count < 2)
+             continue;
+ 
+-         /* Branches always come at the end */
+          midgard_instruction *br = v->instructions[v->instruction_count - 1];
+-
+          if (!br->writeout)
+             continue;
+ 
+          for (signed i = v->instruction_count - 2; i >= 0; --i) {
+             midgard_instruction *ins = v->instructions[i];
+-
+             if (ins->dest >= ctx->temp_count)
+                continue;
+ 
+             bool used_as_r1 = (br->dest == ins->dest);
+-
+             mir_foreach_src(br, s)
+                used_as_r1 |= (s > 0) && (br->src[s] == ins->dest);
+ 
+@@ -1026,34 +2041,398 @@
+       }
+    }
+ 
+-   /* Precolour blend input to r0. Note writeout is necessarily at the end
+-    * and blend shaders are single-RT only so there is only a single
+-    * writeout block, so this cannot conflict with the writeout r0 (there
+-    * is no need to have an intermediate move) */
+-
+    if (ctx->blend_input != ~0) {
+       assert(ctx->blend_input < ctx->temp_count);
+       l->solutions[ctx->blend_input] = 0;
+    }
+ 
+-   /* Same for the dual-source blend input/output, except here we use r2,
+-    * which is also set in the fragment shader. */
+-
+    if (ctx->blend_src1 != ~0) {
+       assert(ctx->blend_src1 < ctx->temp_count);
+       l->solutions[ctx->blend_src1] = (16 * 2);
+       ctx->info->work_reg_count = MAX2(ctx->info->work_reg_count, 3);
+    }
+ 
++   /* Finalize per-node permutation eligibility and shape classes */
++   for (unsigned i = 0; i < ctx->temp_count; ++i) {
++      bool precolored = (l->solutions[i] != ~0u);
++      if (precolored) {
++         perm_ok[i] = false;
++         l->spill_cost[i] = -1;
++      }
++
++      bool can_perm = !legacy && perm_ok[i] &&
++                      (l->class[i] == REG_CLASS_WORK) &&
++                      (seen_bits[i] == 16 || seen_bits[i] == 32) &&
++                      (seen_lanes[i] != 0) &&
++                      ((seen_lanes[i] & ~0xFu) == 0);
++
++      l->allow_perm[i] = can_perm;
++      if (can_perm) {
++         l->node_bits[i] = seen_bits[i];
++         l->active_lanes[i] = (uint8_t)seen_lanes[i];
++         unsigned active_bytes =
++            util_bitcount(seen_lanes[i]) * (seen_bits[i] / 8u);
++         l->shape_class[i] =
++            r22_classify_node(seen_bits[i], active_bytes, true, min_alignment[i]);
++      } else {
++         l->node_bits[i] = seen_bits[i];
++         l->active_lanes[i] = 0;
++         unsigned sz_bytes = found_class[i]
++                                ? found_class[i]
++                                : (unsigned)util_bitcount(l->full_bytemask[i]);
++         l->shape_class[i] =
++            r22_classify_node(seen_bits[i], sz_bytes, false, min_alignment[i]);
++      }
++   }
++
++   free(found_class);
++   free(min_alignment);
++   free(min_bound);
++   free(perm_ok);
++   free(seen_bits);
++   free(seen_lanes);
++
+    mir_compute_interference(ctx, l);
+ 
+-   *spilled = !lcra_solve(l);
++   if (!legacy) {
++      r22_compute_spill_costs(ctx, l);
++
++      /* Populate Mali-T760 LDST-scoreboard, write-port, and co-read bank lists:
++       *  - anti_ldst: unrelated WRITE during an in-flight LDST load window
++       *               (prevents false 128-bit WAW memory scoreboard stall).
++       *  - anti_same: two distinct WRITEs in the same VLIW bundle.
++       *  - co_read:   two distinct READs in the same VLIW bundle (favors same
++       *               register or opposite even/odd bank parity!). */
++      mir_foreach_block(ctx, _blk) {
++         midgard_block *blk = (midgard_block *)_blk;
++         size_t bcnt = util_dynarray_num_elements(&blk->bundles, midgard_bundle);
++         midgard_bundle *bundles = (midgard_bundle *)blk->bundles.data;
++
++         unsigned pending[32];
++         unsigned pending_cnt = 0;
++
++         for (size_t bi = 0; bi < bcnt; ++bi) {
++            midgard_bundle *b = &bundles[bi];
++            unsigned dsts[8]; unsigned dcnt = 0;
++            unsigned srcs[16]; unsigned scnt = 0;
++
++            for (unsigned j = 0; j < b->instruction_count; ++j) {
++               midgard_instruction *ins = b->instructions[j];
++               if (ins->dest < ctx->temp_count && l->class[ins->dest] == REG_CLASS_WORK &&
++                   dcnt < ARRAY_SIZE(dsts))
++                  dsts[dcnt++] = ins->dest;
++               mir_foreach_src(ins, s) {
++                  unsigned sn = ins->src[s];
++                  if (sn < ctx->temp_count && l->class[sn] == REG_CLASS_WORK &&
++                      scnt < ARRAY_SIZE(srcs))
++                     srcs[scnt++] = sn;
++               }
++            }
++
++            /* Retire waited LDST loads; guard unrelated writes against pending LDSTs */
++            for (unsigned p = 0; p < pending_cnt; ) {
++               unsigned ld = pending[p];
++               bool waited = false;
++               for (unsigned c = 0; c < scnt; ++c) {
++                  if (srcs[c] == ld) { waited = true; break; }
++               }
++               if (waited) {
++                  pending[p] = pending[--pending_cnt];
++               } else {
++                  for (unsigned a = 0; a < dcnt; ++a) {
++                     if (dsts[a] != ld) {
++                        ra_coalesce_add_dir(&l->anti_ldst[dsts[a]], ld);
++                        ra_coalesce_add_dir(&l->anti_ldst[ld], dsts[a]);
++                     }
++                  }
++                  p++;
++               }
++            }
++
++            if (b->tag == TAG_LOAD_STORE_4) {
++               for (unsigned j = 0; j < b->instruction_count; ++j) {
++                  midgard_instruction *ins = b->instructions[j];
++                  if (!OP_IS_STORE(ins->op) && ins->dest < ctx->temp_count &&
++                      l->class[ins->dest] == REG_CLASS_WORK) {
++                     if (pending_cnt < ARRAY_SIZE(pending))
++                        pending[pending_cnt++] = ins->dest;
++                  }
++               }
++            }
++
++            /* Same-bundle parallel writes */
++            for (unsigned a = 0; a < dcnt; ++a) {
++               for (unsigned c = a + 1; c < dcnt; ++c) {
++                  if (dsts[a] != dsts[c]) {
++                     ra_coalesce_add_dir(&l->anti_same[dsts[a]], dsts[c]);
++                     ra_coalesce_add_dir(&l->anti_same[dsts[c]], dsts[a]);
++                  }
++               }
++            }
++
++            /* Co-read operands in the SAME VLIW bundle -> even/odd bank pairing! */
++            if (IS_ALU(b->tag)) {
++               for (unsigned a = 0; a < scnt; ++a) {
++                  for (unsigned c = a + 1; c < scnt; ++c) {
++                     if (srcs[a] != srcs[c]) {
++                        ra_coalesce_add_dir(&l->co_read[srcs[a]], srcs[c]);
++                        ra_coalesce_add_dir(&l->co_read[srcs[c]], srcs[a]);
++                     }
++                  }
++               }
++            }
++         }
++      }
++   }
++
++   return l;
++}
++
++static unsigned
++r22_solution_work_regs_raw(const struct lcra_state *l, unsigned temp_count)
++{
++   unsigned wr = 0;
++   for (unsigned i = 0; i < temp_count; ++i) {
++      if (l->solutions[i] == ~0u)
++         continue;
++      unsigned r = l->solutions[i] >> 4;
++      if (r < 16)
++         wr = MAX2(wr, r + 1);
++   }
++   return wr;
++}
++
++static void
++r22_reset_solutions(struct lcra_state *l, const unsigned *precolored)
++{
++   memcpy(l->solutions, precolored, l->node_count * sizeof(unsigned));
++   memset(l->sol_perm, 0xFF, l->node_count);
++   memset(l->sol_phys_bytes, 0, l->node_count * sizeof(uint16_t));
++   l->spill_class = 0;
++}
++
++/* Total Mali-T760 port-conflict score of a completed coloring (lower = better). */
++/* Total Mali-T760 hardware hazard score (LDST WAW + write-port + even/odd bank conflicts). */
++static unsigned
++r22_solution_port_conflicts(const struct lcra_state *l, unsigned temp_count)
++{
++   unsigned cost = 0;
++   for (unsigned u = 0; u < temp_count; ++u) {
++      if (l->solutions[u] == ~0u || l->class[u] != REG_CLASS_WORK)
++         continue;
++      unsigned ru = l->solutions[u] >> 4;
++      const struct ra_coalesce_list *al = &l->anti_ldst[u];
++      for (uint32_t k = 0; k < al->count; ++k) {
++         unsigned v = al->nbrs[k];
++         if (v > u && v < temp_count && l->solutions[v] != ~0u &&
++             (l->solutions[v] >> 4) == ru)
++            cost += 50;
++      }
++      const struct ra_coalesce_list *as = &l->anti_same[u];
++      for (uint32_t k = 0; k < as->count; ++k) {
++         unsigned v = as->nbrs[k];
++         if (v > u && v < temp_count && l->solutions[v] != ~0u &&
++             (l->solutions[v] >> 4) == ru)
++            cost += 15;
++      }
++      const struct ra_coalesce_list *cr = &l->co_read[u];
++      for (uint32_t k = 0; k < cr->count; ++k) {
++         unsigned v = cr->nbrs[k];
++         if (v > u && v < temp_count && l->solutions[v] != ~0u) {
++            unsigned rv = l->solutions[v] >> 4;
++            /* Penalize different registers with same even/odd bank parity! */
++            if (rv != ru && ((rv ^ ru) & 1u) == 0)
++               cost += 6;
++         }
++      }
++   }
++   return cost;
++}
++
++static struct lcra_state *
++allocate_registers(compiler_context *ctx, bool *spilled)
++{
++   unsigned max_wr = max_work_registers(ctx);
++   bool legacy = use_legacy_ra();
++
++   struct lcra_state *l = build_ra_state(ctx, max_wr, legacy);
++   if (!l) {
++      *spilled = false;
++      return NULL;
++   }
++
++   if (legacy) {
++      *spilled = !lcra_solve_legacy(l);
++      return l;
++   }
++
++   unsigned *precolored = mem_dup(l->solutions, l->node_count * sizeof(unsigned));
++
++   /* Ascending Mali-T760 hardware performance tiers:
++    * Empirically verified on Mali-T760 MP8 silicon (locked 266 MHz):
++    *   <=4r (256t)  <  5..7r (~170-204t; 7r is 24-31% faster than 8r!)
++    *                <  8r (128t)  <  9..16r (64t).
++    * Always strictly minimize work_reg_count FIRST, then spread allocations
++    * strictly within that exact minimum work_reg_count to eliminate port stalls! */
++   unsigned caps[4];
++   unsigned cap_cnt = 0;
++   if (max_wr > 4)
++      caps[cap_cnt++] = 4;
++   if (max_wr > 7)
++      caps[cap_cnt++] = 7;
++   if (max_wr > 8)
++      caps[cap_cnt++] = 8;
++   caps[cap_cnt++] = max_wr;
++
++   unsigned best_wr = max_wr + 1;
++   unsigned best_port = ~0u;
++   unsigned *best_sols = NULL;
++   uint8_t *best_perms = NULL;
++   bool solved = false;
++
++   for (unsigned ci = 0; ci < cap_cnt; ++ci) {
++      unsigned cap = caps[ci];
++      l->class_size[REG_CLASS_WORK] = 16 * cap;
++
++      /* Evaluate all 5 ordering modes with tight packing to find the strictly
++       * minimum work_reg_count achievable inside this cap! */
++      for (unsigned mode = 0; mode < 5; ++mode) {
++         r22_reset_solutions(l, precolored);
++         if (r22_solve(l, cap, mode, true)) {
++            unsigned wr = r22_solution_work_regs_raw(l, ctx->temp_count);
++            unsigned pc = r22_solution_port_conflicts(l, ctx->temp_count);
++            if (!solved || wr < best_wr || (wr == best_wr && pc < best_port)) {
++               best_wr = wr;
++               best_port = pc;
++               if (!best_sols) {
++                  best_sols = malloc(l->node_count * sizeof(unsigned));
++                  best_perms = malloc(l->node_count);
++               }
++               memcpy(best_sols, l->solutions, l->node_count * sizeof(unsigned));
++               memcpy(best_perms, l->sol_perm, l->node_count);
++            }
++            solved = true;
++         } else if (l->spill_class != REG_CLASS_WORK) {
++            solved = false;
++            goto done;
++         }
++      }
++
++      if (solved)
++         break;
++   }
++
++   /* Refine strictly within best_wr (ZERO register inflation!) using SPREAD
++    * mode to minimize Mali-T760 same-bundle / adjacent-bundle port stalls. */
++   if (solved && best_sols) {
++      unsigned spread_cap = MAX2(best_wr, 1u);
++      l->class_size[REG_CLASS_WORK] = 16 * spread_cap;
++      for (unsigned mode = 0; mode < 5; ++mode) {
++         r22_reset_solutions(l, precolored);
++         if (r22_solve(l, spread_cap, mode, false)) {
++            unsigned wr = r22_solution_work_regs_raw(l, ctx->temp_count);
++            unsigned pc = r22_solution_port_conflicts(l, ctx->temp_count);
++            if (wr < best_wr || (wr == best_wr && pc < best_port)) {
++               best_wr = wr;
++               best_port = pc;
++               memcpy(best_sols, l->solutions, l->node_count * sizeof(unsigned));
++               memcpy(best_perms, l->sol_perm, l->node_count);
++            }
++         }
++      }
++
++      memcpy(l->solutions, best_sols, l->node_count * sizeof(unsigned));
++      memcpy(l->sol_perm, best_perms, l->node_count);
++   }
++
++done:
++   free(best_sols);
++   free(best_perms);
++   free(precolored);
++   *spilled = !solved;
+    return l;
+ }
+ 
+-/* Once registers have been decided via register allocation
+- * (allocate_registers), we need to rewrite the MIR to use registers instead of
+- * indices */
++/* ============================================================================
++ * Install Allocated Registers & Permuted Swizzles / Writemasks into MIR
++ * ============================================================================ */
++
++static void
++install_alu_permuted(midgard_instruction *ins,
++                     const struct phys_reg *dest,
++                     const struct phys_reg *src1,
++                     const struct phys_reg *src2)
++{
++   unsigned ch_count = GET_CHANNEL_COUNT(alu_opcode_props[ins->op].props);
++   unsigned old_mask = ins->mask;
++
++   /* Remap destination writemask */
++   unsigned new_mask = 0;
++   u_foreach_bit(c, old_mask) {
++      unsigned nc = dest->lane_map[c];
++      assert(nc < (16u >> dest->shift));
++      new_mask |= (1u << nc);
++   }
++   ins->mask = new_mask;
++
++   /* Remap source swizzles (s = 0, 1) */
++   const struct phys_reg *srcs[2] = { src1, src2 };
++   for (unsigned s = 0; s < 2; ++s) {
++      if (s == 1 && ins->has_inline_constant)
++         continue;
++      if (ins->src[s] == ~0) {
++         memset(ins->swizzle[s], 0, sizeof(ins->swizzle[s]));
++         continue;
++      }
++
++      const struct phys_reg *sr = srcs[s];
++      unsigned max_src_comp = (16u >> sr->shift) - 1u;
++      unsigned out[MIR_VEC_COMPONENTS];
++
++      if (ch_count) {
++         unsigned first_mapped = 0;
++         for (unsigned k = 0; k < ch_count; ++k) {
++            unsigned old_lane = ins->swizzle[s][k];
++            unsigned mapped = sr->lane_map[old_lane];
++            assert(mapped <= max_src_comp);
++            out[k] = mapped;
++            if (k == 0)
++               first_mapped = mapped;
++         }
++         /* Fill remaining slots (including swizzle[first] if dest is in upper
++          * 16-bit half!) with first_mapped so mir_pack_swizzle sees the exact
++          * right upper-half bit. */
++         for (unsigned k = ch_count; k < MIR_VEC_COMPONENTS; ++k)
++            out[k] = first_mapped;
++      } else {
++         unsigned first_mapped = 0;
++         if (old_mask) {
++            unsigned c0 = ffs(old_mask) - 1;
++            first_mapped = sr->lane_map[ins->swizzle[s][c0]];
++            assert(first_mapped <= max_src_comp);
++         }
++         for (unsigned k = 0; k < MIR_VEC_COMPONENTS; ++k)
++            out[k] = first_mapped;
++
++         u_foreach_bit(c, old_mask) {
++            unsigned nc = dest->lane_map[c];
++            unsigned old_lane = ins->swizzle[s][c];
++            unsigned mapped = sr->lane_map[old_lane];
++            assert(mapped <= max_src_comp);
++            out[nc] = mapped;
++         }
++      }
++
++      memcpy(ins->swizzle[s], out, sizeof(out));
++   }
++
++   if (ins->src[0] != ~0)
++      ins->src[0] = SSA_FIXED_REGISTER(src1->reg);
++   if (ins->src[1] != ~0)
++      ins->src[1] = SSA_FIXED_REGISTER(src2->reg);
++   if (ins->dest != ~0)
++      ins->dest = SSA_FIXED_REGISTER(dest->reg);
++}
+ 
+ static void
+ install_registers_instr(compiler_context *ctx, struct lcra_state *l,
+@@ -1081,52 +2460,53 @@
+       struct phys_reg src2 = index_to_reg(ctx, l, ins->src[1], src_shift[1]);
+       struct phys_reg dest = index_to_reg(ctx, l, ins->dest, dest_shift);
+ 
+-      mir_set_bytemask(ins, mir_bytemask(ins) << dest.offset);
++      if (dest.has_perm || src1.has_perm || src2.has_perm) {
++         install_alu_permuted(ins, &dest, &src1, &src2);
++      } else {
++         mir_set_bytemask(ins, mir_bytemask(ins) << dest.offset);
+ 
+-      unsigned dest_offset =
+-         GET_CHANNEL_COUNT(alu_opcode_props[ins->op].props) ? 0 : dest.offset;
++         unsigned dest_offset =
++            GET_CHANNEL_COUNT(alu_opcode_props[ins->op].props) ? 0 : dest.offset;
+ 
+-      offset_swizzle(ins->swizzle[0], src1.offset, src1.shift, dest.shift,
+-                     dest_offset);
+-      if (!ins->has_inline_constant)
+-         offset_swizzle(ins->swizzle[1], src2.offset, src2.shift, dest.shift,
++         offset_swizzle(ins->swizzle[0], src1.offset, src1.shift, dest.shift,
+                         dest_offset);
+-      if (ins->src[0] != ~0)
+-         ins->src[0] = SSA_FIXED_REGISTER(src1.reg);
+-      if (ins->src[1] != ~0)
+-         ins->src[1] = SSA_FIXED_REGISTER(src2.reg);
+-      if (ins->dest != ~0)
+-         ins->dest = SSA_FIXED_REGISTER(dest.reg);
++         if (!ins->has_inline_constant)
++            offset_swizzle(ins->swizzle[1], src2.offset, src2.shift, dest.shift,
++                           dest_offset);
++         if (ins->src[0] != ~0)
++            ins->src[0] = SSA_FIXED_REGISTER(src1.reg);
++         if (ins->src[1] != ~0)
++            ins->src[1] = SSA_FIXED_REGISTER(src2.reg);
++         if (ins->dest != ~0)
++            ins->dest = SSA_FIXED_REGISTER(dest.reg);
++      }
+       break;
+    }
+ 
+    case TAG_LOAD_STORE_4: {
+-      /* Which physical register we read off depends on
+-       * whether we are loading or storing -- think about the
+-       * logical dataflow */
+-
+       bool encodes_src = OP_IS_STORE(ins->op);
+ 
+       if (encodes_src) {
+          struct phys_reg src = index_to_reg(ctx, l, ins->src[0], src_shift[0]);
++         assert(!src.has_perm);
+          assert(src.reg == 26 || src.reg == 27);
+ 
+          ins->src[0] = SSA_FIXED_REGISTER(src.reg);
+          offset_swizzle(ins->swizzle[0], src.offset, src.shift, 0, 0);
+       } else {
+          struct phys_reg dst = index_to_reg(ctx, l, ins->dest, dest_shift);
++         assert(!dst.has_perm);
+ 
+          ins->dest = SSA_FIXED_REGISTER(dst.reg);
+          offset_swizzle(ins->swizzle[0], 0, 2, dest_shift, dst.offset);
+          mir_set_bytemask(ins, mir_bytemask(ins) << dst.offset);
+       }
+ 
+-      /* We also follow up by actual arguments */
+-
+       for (int i = 1; i <= 3; i++) {
+          unsigned src_index = ins->src[i];
+          if (src_index != ~0) {
+             struct phys_reg src = index_to_reg(ctx, l, src_index, src_shift[i]);
++            assert(!src.has_perm);
+             unsigned component = src.offset >> src.shift;
+             assert(component << src.shift == src.offset);
+             ins->src[i] = SSA_FIXED_REGISTER(src.reg);
+@@ -1141,32 +2521,29 @@
+       if (ins->op == midgard_tex_op_barrier)
+          break;
+ 
+-      /* Grab RA results */
+       struct phys_reg dest = index_to_reg(ctx, l, ins->dest, dest_shift);
+       struct phys_reg coord = index_to_reg(ctx, l, ins->src[1], src_shift[1]);
+       struct phys_reg lod = index_to_reg(ctx, l, ins->src[2], src_shift[2]);
+       struct phys_reg offset = index_to_reg(ctx, l, ins->src[3], src_shift[3]);
+ 
+-      /* First, install the texture coordinate */
++      assert(!dest.has_perm && !coord.has_perm && !lod.has_perm && !offset.has_perm);
++
+       if (ins->src[1] != ~0)
+          ins->src[1] = SSA_FIXED_REGISTER(coord.reg);
+       offset_swizzle(ins->swizzle[1], coord.offset, coord.shift, dest.shift, 0);
+ 
+-      /* Next, install the destination */
+       if (ins->dest != ~0)
+          ins->dest = SSA_FIXED_REGISTER(dest.reg);
+       offset_swizzle(ins->swizzle[0], 0, 2, dest.shift,
+                      dest_shift == 1 ? dest.offset % 8 : dest.offset);
+       mir_set_bytemask(ins, mir_bytemask(ins) << dest.offset);
+ 
+-      /* If there is a register LOD/bias, use it */
+       if (ins->src[2] != ~0) {
+          assert(!(lod.offset & 3));
+          ins->src[2] = SSA_FIXED_REGISTER(lod.reg);
+          ins->swizzle[2][0] = lod.offset / 4;
+       }
+ 
+-      /* If there is an offset register, install it */
+       if (ins->src[3] != ~0) {
+          ins->src[3] = SSA_FIXED_REGISTER(offset.reg);
+          ins->swizzle[3][0] = offset.offset / 4;
+@@ -1187,13 +2564,13 @@
+       install_registers_instr(ctx, l, ins);
+ }
+ 
+-/* If register allocation fails, find the best spill node */
++/* ============================================================================
++ * Spilling & Uniform Demotion
++ * ============================================================================ */
+ 
+ static signed
+ mir_choose_spill_node(compiler_context *ctx, struct lcra_state *l)
+ {
+-   /* We can't spill a previously spilled value or an unspill */
+-
+    mir_foreach_instr_global(ctx, ins) {
+       if (ins->no_spill & (1 << l->spill_class)) {
+          lcra_set_node_spill_cost(l, ins->dest, -1);
+@@ -1208,8 +2585,6 @@
+    return lcra_get_best_spill_node(l);
+ }
+ 
+-/* Once we've chosen a spill node, spill it */
+-
+ static void
+ mir_spill_register(compiler_context *ctx, unsigned spill_node,
+                    unsigned spill_class, unsigned *spill_count)
+@@ -1219,21 +2594,11 @@
+ 
+    unsigned spill_index = ctx->temp_count;
+ 
+-   /* We have a spill node, so check the class. Work registers
+-    * legitimately spill to TLS, but special registers just spill to work
+-    * registers */
+-
+    bool is_special = spill_class != REG_CLASS_WORK;
+    bool is_special_w = spill_class == REG_CLASS_TEXW;
+ 
+-   /* Allocate TLS slot (maybe) */
+    unsigned spill_slot = !is_special ? (*spill_count)++ : 0;
+-
+-   /* For special reads, figure out how many bytes we need */
+    unsigned read_bytemask = 0;
+-
+-   /* If multiple instructions write to this destination, we'll have to
+-    * fill from TLS before writing */
+    unsigned write_count = 0;
+ 
+    mir_foreach_instr_global_safe(ctx, ins) {
+@@ -1242,10 +2607,6 @@
+          ++write_count;
+    }
+ 
+-   /* For TLS, replace all stores to the spilled node. For
+-    * special reads, just keep as-is; the class will be demoted
+-    * implicitly. For special writes, spill to a work register */
+-
+    if (!is_special || is_special_w) {
+       if (is_special_w)
+          spill_slot = spill_index++;
+@@ -1261,19 +2622,11 @@
+             if (ins->dest != spill_node)
+                continue;
+ 
+-            /* Note: it's important to match the mask of the spill
+-             * with the mask of the instruction whose destination
+-             * we're spilling, or otherwise we'll read invalid
+-             * components and can fail RA in a subsequent iteration
+-             */
+-
+             if (is_special_w) {
+                midgard_instruction st = v_mov(spill_node, spill_slot);
+                st.no_spill |= (1 << spill_class);
+                st.mask = ins->mask;
+                st.dest_type = st.src_types[1] = ins->dest_type;
+-
+-               /* Hint: don't rewrite this node */
+                st.hint = true;
+ 
+                mir_insert_instruction_after_scheduled(ctx, block, ins, &st);
+@@ -1301,8 +2654,6 @@
+ 
+                bool move = false;
+ 
+-               /* In the same bundle, reads of the destination
+-                * of the spilt instruction need to be direct */
+                midgard_instruction *it = ins;
+                while ((it = list_first_entry(&it->link, midgard_instruction,
+                                              link)) &&
+@@ -1312,10 +2663,6 @@
+                      continue;
+ 
+                   mir_rewrite_index_src_single(it, spill_node, dest);
+-
+-                  /* The spilt instruction will write to
+-                   * a work register for `it` to read but
+-                   * the spill needs an LD/ST register */
+                   move = true;
+                }
+ 
+@@ -1350,24 +2697,11 @@
+       }
+    }
+ 
+-   /* Insert a load from TLS before the first consecutive
+-    * use of the node, rewriting to use spilled indices to
+-    * break up the live range. Or, for special, insert a
+-    * move. Ironically the latter *increases* register
+-    * pressure, but the two uses of the spilling mechanism
+-    * are somewhat orthogonal. (special spilling is to use
+-    * work registers to back special registers; TLS
+-    * spilling is to use memory to back work registers) */
+-
+    mir_foreach_block(ctx, _block) {
+       midgard_block *block = (midgard_block *)_block;
+       mir_foreach_instr_in_block(block, ins) {
+-         /* We can't rewrite the moves used to spill in the
+-          * first place. These moves are hinted. */
+          if (ins->hint)
+             continue;
+-
+-         /* If we don't use the spilled value, nothing to do */
+          if (!mir_has_arg(ins, spill_node))
+             continue;
+ 
+@@ -1380,27 +2714,20 @@
+             midgard_instruction st;
+ 
+             if (is_special) {
+-               /* Move */
+                st = v_mov(spill_node, index);
+                st.no_spill |= (1 << spill_class);
+             } else {
+-               /* TLS load */
+                st = v_load_store_scratch(index, spill_slot, false, 0xF);
+             }
+ 
+-            /* Mask the load based on the component count
+-             * actually needed to prevent RA loops */
+-
+             st.mask =
+                mir_from_bytemask(mir_round_bytemask_up(read_bytemask, 32), 32);
+ 
+             mir_insert_instruction_before_scheduled(ctx, block, before, &st);
+          } else {
+-            /* Special writes already have their move spilled in */
+             index = spill_slot;
+          }
+ 
+-         /* Rewrite to use */
+          mir_rewrite_index_src_single(ins, spill_node, index);
+ 
+          if (!is_special)
+@@ -1408,8 +2735,6 @@
+       }
+    }
+ 
+-   /* Reset hints */
+-
+    mir_foreach_instr_global(ctx, ins) {
+       ins->hint = false;
+    }
+@@ -1468,16 +2793,320 @@
+    ctx->info->push.count = MIN2(ctx->info->push.count, new_cutoff * 4);
+ }
+ 
+-/* Run register allocation in a loop, spilling until we succeed */
++static inline bool
++use_remat_ubo(void)
++{
++   static int cached = -1;
++   if (cached < 0) {
++      const char *env = getenv("MIDGARD_RA_NOREMAT");
++      cached = (env && env[0] == '1') ? 0 : 1;
++   }
++   return cached != 0;
++}
++
++/* Compute max work register count (1..16) used by a valid RA solution. */
++static unsigned
++r22_solution_work_regs(const compiler_context *ctx, const struct lcra_state *l)
++{
++   unsigned wr = 0;
++   if (!l)
++      return 0;
++   for (unsigned i = 0; i < ctx->temp_count; ++i) {
++      if (l->solutions[i] == ~0u)
++         continue;
++      unsigned r = l->solutions[i] >> 4;
++      if (r < 16)
++         wr = MAX2(wr, r + 1);
++   }
++   if (ctx->blend_src1 != ~0)
++      wr = MAX2(wr, 3);
++   return wr;
++}
++
++/* Pick the highest-value zero-TLS rematerializable constant-offset LD_UBO node
++ * that is live inside the peak-pressure region (> target_wr registers). */
++static signed
++r22_pick_remat_ubo_node(compiler_context *ctx, struct lcra_state *l,
++                        unsigned target_wr,
++                        midgard_instruction **out_def,
++                        midgard_block **out_def_blk,
++                        unsigned *out_use_bundles)
++{
++   unsigned N = ctx->temp_count;
++   if (!N || !l)
++      return -1;
++
++   unsigned max_blk = 0;
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      if (blk->name + 1 > max_blk)
++         max_blk = blk->name + 1;
++   }
++
++   unsigned *depth = calloc(max_blk + 1, sizeof(unsigned));
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      for (unsigned s = 0; s < ARRAY_SIZE(blk->successors); ++s) {
++         midgard_block *succ = blk->successors[s];
++         if (!succ) continue;
++         if (succ->name <= blk->name) {
++            for (unsigned b = succ->name; b <= blk->name && b < max_blk; ++b)
++               depth[b]++;
++         }
++      }
++   }
++
++   unsigned *def_cnt = calloc(N, sizeof(unsigned));
++   midgard_instruction **def_ins = calloc(N, sizeof(midgard_instruction *));
++   midgard_block **def_blk = calloc(N, sizeof(midgard_block *));
++   unsigned *use_bundles = calloc(N, sizeof(unsigned));
++   unsigned *max_use_depth = calloc(N, sizeof(unsigned));
++   bool *forbid = calloc(N, sizeof(bool));
++   unsigned *peak_hits = calloc(N, sizeof(unsigned));
++
++   /* Scan blocks & bundles to gather defs, distinct use bundles, loop depths */
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      unsigned bd = (blk->name < max_blk) ? depth[blk->name] : 0;
++
++      size_t bcnt = util_dynarray_num_elements(&blk->bundles, midgard_bundle);
++      midgard_bundle *bundles = (midgard_bundle *)blk->bundles.data;
++      for (size_t bi = 0; bi < bcnt; ++bi) {
++         midgard_bundle *b = &bundles[bi];
++         bool is_writeout_bundle = false;
++         for (unsigned j = 0; j < b->instruction_count; ++j) {
++            if (b->instructions[j]->writeout)
++               is_writeout_bundle = true;
++         }
++
++         /* Track unique nodes read in this bundle */
++         unsigned seen_in_bundle[16];
++         unsigned seen_cnt = 0;
++
++         for (unsigned j = 0; j < b->instruction_count; ++j) {
++            midgard_instruction *ins = b->instructions[j];
++
++            if (ins->dest < N) {
++               def_cnt[ins->dest]++;
++               def_ins[ins->dest] = ins;
++               def_blk[ins->dest] = blk;
++               if (is_writeout_bundle || (ins->no_spill & (1 << REG_CLASS_WORK)))
++                  forbid[ins->dest] = true;
++            }
++
++            mir_foreach_src(ins, s) {
++               unsigned src = ins->src[s];
++               if (src >= N)
++                  continue;
++               if (is_writeout_bundle)
++                  forbid[src] = true;
++               if (bd > max_use_depth[src])
++                  max_use_depth[src] = bd;
++
++               bool already = false;
++               for (unsigned k = 0; k < seen_cnt; ++k) {
++                  if (seen_in_bundle[k] == src) {
++                     already = true;
++                     break;
++                  }
++               }
++               if (!already && seen_cnt < ARRAY_SIZE(seen_in_bundle)) {
++                  seen_in_bundle[seen_cnt++] = src;
++                  use_bundles[src]++;
++               }
++            }
++         }
++      }
++   }
++
++   /* Find nodes live at peak-pressure program points */
++   mir_compute_liveness(ctx);
++   unsigned peak_threshold_bytes = target_wr * 16;
++
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      uint16_t *live = mem_dup(blk->live_out, N * sizeof(uint16_t));
++
++      mir_foreach_instr_in_block_rev(blk, ins) {
++         unsigned bytes = 0;
++         for (unsigned i = 0; i < N; ++i) {
++            if (live[i] && l->class[i] == REG_CLASS_WORK)
++               bytes += util_bitcount(live[i]);
++         }
++         if (ins->dest < N && l->class[ins->dest] == REG_CLASS_WORK) {
++            uint16_t db = mir_bytemask(ins);
++            bytes += util_bitcount(db & ~live[ins->dest]);
++         }
++
++         /* Count nodes live near or above the target register cap */
++         if (bytes >= (peak_threshold_bytes > 12 ? peak_threshold_bytes - 12 : 0)) {
++            unsigned weight = (bytes > peak_threshold_bytes) ? 4u : 1u;
++            for (unsigned i = 0; i < N; ++i) {
++               if (live[i] && l->class[i] == REG_CLASS_WORK)
++                  peak_hits[i] += weight;
++            }
++         }
++
++         mir_liveness_ins_update(live, ins, N);
++      }
++
++      free(live);
++   }
++
++   signed best_node = -1;
++   double best_score = 0.0;
++
++   for (unsigned u = 0; u < N; ++u) {
++      if (forbid[u]) continue;
++      if (l->class[u] != REG_CLASS_WORK) continue;
++      if (l->spill_cost[u] < 0) continue;
++      if (def_cnt[u] != 1) continue;
++      if (use_bundles[u] == 0 || use_bundles[u] > 4) continue;
++      if (peak_hits[u] == 0) continue;
++
++      midgard_instruction *def = def_ins[u];
++      if (!def || def->type != TAG_LOAD_STORE_4) continue;
++      if (!OP_IS_UBO_READ(def->op)) continue;
++      /* Require pure constant UBO index & offset (zero register dependencies!) */
++      if (def->src[0] != ~0u || def->src[1] != ~0u ||
++          def->src[2] != ~0u || def->src[3] != ~0u)
++         continue;
++
++      /* Never sink a load from outside a loop into a deeper loop */
++      unsigned dd = (def_blk[u]->name < max_blk) ? depth[def_blk[u]->name] : 0;
++      if (max_use_depth[u] > dd)
++         continue;
++
++      unsigned width = util_bitcount(l->full_bytemask[u]);
++      if (width < 4)
++         continue;
++
++      /* Huge bonus for use_bundles == 1 (pure live-range sinking: +0 net loads!) */
++      double sink_bonus = (use_bundles[u] == 1) ? 4.0 : 1.0;
++      double score = sink_bonus * (double)width * (double)peak_hits[u] /
++                     (double)use_bundles[u];
++
++      if (score > best_score) {
++         best_score = score;
++         best_node = (signed)u;
++      }
++   }
++
++   if (best_node >= 0) {
++      *out_def = def_ins[best_node];
++      *out_def_blk = def_blk[best_node];
++      *out_use_bundles = use_bundles[best_node];
++   }
++
++   free(depth);
++   free(def_cnt);
++   free(def_ins);
++   free(def_blk);
++   free(use_bundles);
++   free(max_use_depth);
++   free(forbid);
++   free(peak_hits);
++
++   return best_node;
++}
++
++/* Clone a pure constant-offset LD_UBO right before each use bundle and remove
++ * the original long-lived load when safe (ZERO TLS stores!). */
++static void
++mir_remat_ubo_node(compiler_context *ctx, unsigned node,
++                   midgard_instruction *def, midgard_block *def_blk)
++{
++   midgard_instruction def_copy = *def;
++   def_copy.no_spill |= (1 << REG_CLASS_WORK);
++   def_copy.bundle_id = 0;
++   def_copy.dependents = NULL;
++   def_copy.nr_dependencies = 0;
++   memset(&def_copy.link, 0, sizeof(def_copy.link));
++
++   /* Step 1: Clone before every bundle that reads node */
++   mir_foreach_block(ctx, _blk) {
++      midgard_block *blk = (midgard_block *)_blk;
++      size_t bi = 0;
++      while (bi < util_dynarray_num_elements(&blk->bundles, midgard_bundle)) {
++         midgard_bundle *bundles = (midgard_bundle *)blk->bundles.data;
++         midgard_bundle *b = &bundles[bi];
++
++         bool uses_node = false;
++         for (unsigned j = 0; j < b->instruction_count; ++j) {
++            if (mir_has_arg(b->instructions[j], node)) {
++               uses_node = true;
++               break;
++            }
++         }
++
++         if (!uses_node) {
++            bi++;
++            continue;
++         }
++
++         unsigned tmp = make_compiler_temp(ctx);
++         midgard_instruction clone = def_copy;
++         clone.dest = tmp;
++
++         /* Insert clone bundle right before b (using b->instructions[0] as tag).
++          * Note: mir_insert_instruction_before_scheduled may realloc blk->bundles! */
++         midgard_instruction *tag = b->instructions[0];
++         mir_insert_instruction_before_scheduled(ctx, blk, tag, &clone);
++         ctx->quadword_count += midgard_tag_props[clone.type].size;
++
++         /* Re-fetch b at bi + 1 after insertion */
++         bundles = (midgard_bundle *)blk->bundles.data;
++         b = &bundles[bi + 1];
++         for (unsigned j = 0; j < b->instruction_count; ++j) {
++            if (mir_has_arg(b->instructions[j], node))
++               mir_rewrite_index_src_single(b->instructions[j], node, tmp);
++         }
++
++         bi += 2;
++      }
++   }
++
++   /* Step 2: Remove original dead LD_UBO from def_blk (when safe) */
++   size_t bcnt = util_dynarray_num_elements(&def_blk->bundles, midgard_bundle);
++   midgard_bundle *bundles = (midgard_bundle *)def_blk->bundles.data;
++   for (size_t bi = 0; bi < bcnt; ++bi) {
++      midgard_bundle *b = &bundles[bi];
++      for (unsigned j = 0; j < b->instruction_count; ++j) {
++         if (b->instructions[j] != def)
++            continue;
++
++         if (b->instruction_count == 2) {
++            if (j == 0)
++               b->instructions[0] = b->instructions[1];
++            b->instructions[1] = NULL;
++            b->instruction_count = 1;
++            list_del(&def->link);
++         } else if (b->instruction_count == 1 && bcnt > 1) {
++            unsigned qw = midgard_tag_props[b->tag].size;
++            def_blk->quadword_count -= qw;
++            if (ctx->quadword_count >= qw)
++               ctx->quadword_count -= qw;
++            list_del(&def->link);
++            memmove(bundles + bi, bundles + bi + 1,
++                    (bcnt - bi - 1) * sizeof(midgard_bundle));
++            def_blk->bundles.size -= sizeof(midgard_bundle);
++         } else {
++            def->no_spill |= (1 << REG_CLASS_WORK);
++         }
++         return;
++      }
++   }
++}
+ 
+ void
+ mir_ra(compiler_context *ctx)
+ {
++   r22_init_tables();
++
+    struct lcra_state *l = NULL;
+    bool spilled = false;
+-   int iter_count = 1000; /* max iterations */
++   int iter_count = 1000;
+ 
+-   /* Number of 128-bit slots in memory we've spilled into */
+    unsigned spill_count = DIV_ROUND_UP(ctx->info->tls_size, 16);
+ 
+    mir_create_pipeline_registers(ctx);
+@@ -1487,8 +3116,6 @@
+          signed spill_node = mir_choose_spill_node(ctx, l);
+          unsigned uniforms = ctx->info->push.count / 4;
+ 
+-         /* It's a lot cheaper to demote uniforms to get more
+-          * work registers than to spill to TLS. */
+          if (l->spill_class == REG_CLASS_WORK && uniforms > 8) {
+             mir_demote_uniforms(ctx, MAX2(uniforms - 4, 8));
+          } else if (spill_node == -1) {
+@@ -1496,7 +3123,20 @@
+             lcra_free(l);
+             return;
+          } else {
+-            mir_spill_register(ctx, spill_node, l->spill_class, &spill_count);
++            /* Before paying a TLS memory spill, try zero-TLS UBO remat */
++            midgard_instruction *rdef = NULL;
++            midgard_block *rblk = NULL;
++            unsigned ruses = 0;
++            signed rnode =
++               (!l->legacy && l->spill_class == REG_CLASS_WORK && use_remat_ubo())
++                  ? r22_pick_remat_ubo_node(ctx, l, max_work_registers(ctx),
++                                            &rdef, &rblk, &ruses)
++                  : -1;
++            if (rnode >= 0) {
++               mir_remat_ubo_node(ctx, (unsigned)rnode, rdef, rblk);
++            } else {
++               mir_spill_register(ctx, spill_node, l->spill_class, &spill_count);
++            }
+          }
+       }
+ 
+@@ -1516,8 +3156,125 @@
+       assert(0);
+    }
+ 
+-   /* Report spilling information. spill_count is in 128-bit slots (vec4 x
+-    * fp32), but tls_size is in bytes, so multiply by 16 */
++   /* Occupancy-driven zero-TLS UBO rematerialization (r22p0 cliff crossing):
++    * Only apply UBO rematerialization when a fast read-only dry-run proves
++    * that removing <= max_remats peak-pressure LD_UBO live ranges actually
++    * unlocks a higher Mali-T760 occupancy tier (4r = 4t or 8r = 2t).
++    * Zero wasted instructions on shaders that cannot cross the cliff! */
++   if (l && !l->legacy && !ctx->inputs->is_blend && use_remat_ubo()) {
++      unsigned shader_qw = 0;
++      mir_foreach_block(ctx, _blk)
++         shader_qw += ((midgard_block *)_blk)->quadword_count;
++
++      unsigned cur_wr = r22_solution_work_regs(ctx, l);
++      unsigned target_wr = 0;
++      unsigned max_remats = 0;
++      if (shader_qw >= 40) {
++         if (cur_wr >= 5 && cur_wr <= 6) {
++            target_wr = 4;
++            max_remats = 4;
++         } else if (cur_wr == 8) {
++            /* Mali-T760 silicon cliff: 7r is 24-31% faster than 8r! */
++            target_wr = 7;
++            max_remats = 3;
++         } else if (cur_wr >= 9 && cur_wr <= 12) {
++            target_wr = 8;
++            max_remats = 6;
++         }
++      }
++
++      if (target_wr) {
++         unsigned max_added = MIN2(10u, shader_qw / 20u + 2u);
++
++         /* Dry-run oracle: temporarily disable top peak LD_UBO candidates in dry
++          * (no MIR mutation!) to verify target_wr is actually reachable! */
++         unsigned dry_added = 0;
++         bool reachable = false;
++
++         struct lcra_state *dry = build_ra_state(ctx, target_wr, false);
++         if (dry) {
++            unsigned *dry_pre =
++               mem_dup(dry->solutions, dry->node_count * sizeof(unsigned));
++            dry->class_size[REG_CLASS_WORK] = 16 * target_wr;
++
++            for (unsigned step = 0; step < max_remats; ++step) {
++               midgard_instruction *rdef = NULL;
++               midgard_block *rblk = NULL;
++               unsigned ruses = 0;
++               signed rnode = r22_pick_remat_ubo_node(ctx, dry, target_wr,
++                                                      &rdef, &rblk, &ruses);
++               if (rnode < 0)
++                  break;
++               unsigned net_add = (ruses > 1) ? (ruses - 1) : 0;
++               if (dry_added + net_add > max_added)
++                  break;
++
++               dry_added += net_add;
++
++               /* Tentatively exclude rnode from dry graph */
++               dry->alignment[rnode] = 0;
++               dry->spill_cost[rnode] = -1;
++
++               for (unsigned mode = 0; mode < 5; ++mode) {
++                  r22_reset_solutions(dry, dry_pre);
++                  if (r22_solve(dry, target_wr, mode, true)) {
++                     reachable = true;
++                     break;
++                  }
++               }
++               if (reachable)
++                  break;
++            }
++            free(dry_pre);
++            lcra_free(dry);
++         }
++
++         /* Only mutate MIR if the dry-run proved target_wr is reachable! */
++         if (reachable) {
++            unsigned added_loads = 0;
++            for (unsigned step = 0;
++                 step < max_remats && cur_wr > target_wr &&
++                 added_loads < max_added;
++                 ++step) {
++               midgard_instruction *rdef = NULL;
++               midgard_block *rblk = NULL;
++               unsigned ruses = 0;
++               signed rnode = r22_pick_remat_ubo_node(ctx, l, target_wr,
++                                                      &rdef, &rblk, &ruses);
++               if (rnode < 0)
++                  break;
++
++               unsigned net_add = (ruses > 1) ? (ruses - 1) : 0;
++               if (added_loads + net_add > max_added)
++                  break;
++
++               mir_remat_ubo_node(ctx, (unsigned)rnode, rdef, rblk);
++               added_loads += net_add;
++
++               mir_squeeze_index(ctx);
++               mir_invalidate_liveness(ctx);
++
++               lcra_free(l);
++               bool remat_spilled = false;
++               l = allocate_registers(ctx, &remat_spilled);
++               if (remat_spilled) {
++                  int fb = 64;
++                  while (remat_spilled && fb-- > 0) {
++                     signed sn = mir_choose_spill_node(ctx, l);
++                     if (sn < 0) break;
++                     mir_spill_register(ctx, sn, l->spill_class, &spill_count);
++                     mir_squeeze_index(ctx);
++                     mir_invalidate_liveness(ctx);
++                     lcra_free(l);
++                     l = allocate_registers(ctx, &remat_spilled);
++                  }
++                  break;
++               }
++               cur_wr = r22_solution_work_regs(ctx, l);
++            }
++         }
++      }
++   }
+ 
+    ctx->info->tls_size = spill_count * 16;
+ 

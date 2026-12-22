@@ -1,0 +1,276 @@
+From 2290f2068e6f76055d5c48bf3075c9dc546c5ac8 Mon Sep 17 00:00:00 2001
+From: panvk-v5-port <panvk@local>
+Date: Sun, 20 Dec 2026 19:56:36 +0000
+Subject: [PATCH 07/15] panvk/v5: Midgard tilebuffer input attachments and
+ disable arch-5 AFBC
+
+- Lower color/ZS subpassLoad input attachments directly to Midgard tilebuffer loads (nir_load_output / nir_load_raw_output_pan) instead of Bifrost load_tile_pan + load_cumulative_coverage_pan, and run pan_nir_lower_framebuffer on arch-5 FS for non-native tilebuffer formats.
+- Disable AFBC on Midgard arch <= 5 in panvk_image.c (prevents uninitialized AFBC body_offset MMU faults on optimal/copy textures under Impeller Vulkan).
+- Route Midgard unhandled intrinsic/texture diagnostics via mesa_loge for Android logcat visibility.
+---
+ .../compiler/midgard/midgard_compile.c        |   9 +-
+ src/panfrost/vulkan/panvk_image.c             |   6 +-
+ ...anvk_vX_nir_lower_input_attachment_loads.c | 135 ++++++++++++++++++
+ src/panfrost/vulkan/panvk_vX_shader.c         |  10 ++
+ 4 files changed, 153 insertions(+), 7 deletions(-)
+
+diff --git a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+index 06f6eaf..04f7893 100644
+--- a/src/panfrost/compiler/midgard/midgard_compile.c
++++ b/src/panfrost/compiler/midgard/midgard_compile.c
+@@ -17,6 +17,7 @@
+ #include "compiler/glsl_types.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "util/half_float.h"
++#include "util/log.h"
+ #include "util/list.h"
+ #include "util/shader_stats.h"
+ #include "util/u_debug.h"
+@@ -2109,8 +2110,8 @@ emit_intrinsic(compiler_context *ctx, nir_intrinsic_instr *instr)
+       break;
+ 
+    default:
+-      fprintf(stderr, "Unhandled intrinsic %s\n",
+-              nir_intrinsic_infos[instr->intrinsic].name);
++      mesa_loge("midgard: Unhandled intrinsic %s (stage=%d, name=%s)\n",
++              nir_intrinsic_infos[instr->intrinsic].name, ctx->stage, ctx->nir->info.name ? ctx->nir->info.name : "?");
+       assert(0);
+       break;
+    }
+@@ -2444,7 +2445,7 @@ emit_texop_native(compiler_context *ctx, nir_tex_instr *instr,
+          break;
+ 
+       default: {
+-         fprintf(stderr, "Unknown texture source type: %d\n",
++         mesa_loge("midgard: Unknown texture source type: %d\n",
+                  instr->src[i].src_type);
+          assert(0);
+       }
+@@ -2471,7 +2472,7 @@ emit_tex(compiler_context *ctx, nir_tex_instr *instr)
+       emit_texop_native(ctx, instr, midgard_tex_op_fetch);
+       break;
+    default: {
+-      fprintf(stderr, "Unhandled texture op: %d\n", instr->op);
++      mesa_loge("midgard: Unhandled texture op: %d\n", instr->op);
+       assert(0);
+    }
+    }
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index 1404396..947b759 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -60,7 +60,7 @@ panvk_image_can_use_afbc(
+     * GetPhysicalDeviceImageFormatProperties2() and we don't have enough
+     * information to conduct a full image property check in this context.
+     */
+-   return !PANVK_DEBUG(NO_AFBC) &&
++   return arch >= 6 && !PANVK_DEBUG(NO_AFBC) &&
+           !(usage &
+             (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) &&
+           pan_query_afbc(&phys_dev->kmod.dev->props) &&
+@@ -208,8 +208,8 @@ panvk_image_can_use_mod(struct panvk_image *image,
+           image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
+ 
+    if (drm_is_afbc(mod)) {
+-      /* AFBC explicitly disabled. */
+-      if (PANVK_DEBUG(NO_AFBC))
++      /* AFBC explicitly disabled or unsupported on Midgard v5. */
++      if (arch <= 5 || PANVK_DEBUG(NO_AFBC))
+          return false;
+ 
+       /* Can't do AFBC if store/host copy is requested. */
+diff --git a/src/panfrost/vulkan/panvk_vX_nir_lower_input_attachment_loads.c b/src/panfrost/vulkan/panvk_vX_nir_lower_input_attachment_loads.c
+index 9d8d1e2..f756e05 100644
+--- a/src/panfrost/vulkan/panvk_vX_nir_lower_input_attachment_loads.c
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_input_attachment_loads.c
+@@ -20,10 +20,70 @@
+ #include "pan_nir.h"
+ 
+ struct panvk_lower_input_attachment_load_ctx {
++   const struct vk_graphics_pipeline_state *state;
+    uint32_t ro_color_mask;
+    uint32_t input_attachment_read;
+ };
+ 
++#if PAN_ARCH == 5
++static nir_def *
++v5_emit_color_tile_load(nir_builder *b, unsigned rt,
++                        unsigned num_components, unsigned bit_size,
++                        nir_alu_type dest_type,
++                        enum gl_access_qualifier access,
++                        nir_io_semantics iosem)
++{
++   iosem.location = FRAG_RESULT_DATA0 + rt;
++   unsigned load_bits = bit_size == 16 ? 16 : 32;
++   nir_def *val = nir_load_output(b, 4, load_bits, nir_imm_int(b, 0),
++                                  .dest_type = dest_type,
++                                  .io_semantics = iosem);
++   if (load_bits != bit_size)
++      val = nir_convert_to_bit_size(b, val, nir_alu_type_get_base_type(dest_type), bit_size);
++   return nir_trim_vector(b, val, num_components);
++}
++
++static nir_def *
++v5_emit_zs_tile_load(nir_builder *b, nir_intrinsic_instr *intr,
++                     nir_alu_type dest_type, nir_io_semantics iosem)
++{
++   iosem.location = dest_type == nir_type_float32 ? FRAG_RESULT_DEPTH
++                                                  : FRAG_RESULT_STENCIL;
++   if (iosem.location == FRAG_RESULT_STENCIL) {
++      nir_def *raw = nir_load_raw_output_pan(b, 4, 32, intr->src[2].ssa,
++                                             .io_semantics = iosem);
++      nir_def *s = nir_iand_imm(b, nir_channel(b, raw, 0), BITFIELD_MASK(8));
++      return nir_resize_vector(b, s, intr->def.num_components);
++   }
++   nir_def *z = nir_load_output(b, 4, 32, nir_imm_int(b, 0),
++                                .dest_type = dest_type,
++                                .io_semantics = iosem);
++   return nir_trim_vector(b, z, intr->def.num_components);
++}
++
++static nir_def *
++v5_emit_dynamic_color_tile_load(nir_builder *b, nir_def *target, unsigned rt,
++                                unsigned num_components, unsigned bit_size,
++                                nir_alu_type dest_type,
++                                enum gl_access_qualifier access,
++                                nir_io_semantics iosem)
++{
++   if (rt >= 7)
++      return v5_emit_color_tile_load(b, 7, num_components, bit_size,
++                                     dest_type, access, iosem);
++   nir_def *then_val, *else_val;
++   nir_push_if(b, nir_ieq_imm(b, target, rt));
++   then_val = v5_emit_color_tile_load(b, rt, num_components, bit_size,
++                                      dest_type, access, iosem);
++   nir_push_else(b, NULL);
++   else_val = v5_emit_dynamic_color_tile_load(b, target, rt + 1,
++                                              num_components, bit_size,
++                                              dest_type, access, iosem);
++   nir_pop_if(b, NULL);
++   return nir_if_phi(b, then_val, else_val);
++}
++#endif
++
+ static bool
+ collect_frag_writes(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -122,6 +182,79 @@ lower_input_attachment_load(nir_builder *b, nir_intrinsic_instr *intr,
+    range = range == 0 ? 9 - index_imm : range;
+    ctx->input_attachment_read |= BITFIELD_RANGE(index_imm, range);
+ 
++#if PAN_ARCH == 5
++   {
++      const struct vk_input_attachment_location_state *ial =
++         ctx->state ? ctx->state->ial : NULL;
++      nir_io_semantics iosem = {0};
++      iosem.fb_fetch_output = true;
++      iosem.fb_fetch_output_coherent = !!(nir_intrinsic_access(intr) & ACCESS_COHERENT);
++
++      if (ial && nir_src_is_const(nir_src_for_ssa(index_ssa))) {
++         uint32_t idx = index_imm;
++         uint32_t depth_idx = ial->depth_att == MESA_VK_ATTACHMENT_NO_INDEX
++                                 ? 0 : ial->depth_att + 1;
++         uint32_t stencil_idx = ial->stencil_att == MESA_VK_ATTACHMENT_NO_INDEX
++                                   ? 0 : ial->stencil_att + 1;
++         uint32_t static_target = ~0u;
++         if (depth_idx == idx || stencil_idx == idx) {
++            static_target = PANVK_ZS_ATTACHMENT;
++         } else {
++            for (unsigned i = 0; i < ial->color_attachment_count; i++) {
++               if (ial->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
++                  continue;
++               if (ial->color_map[i] + 1 == idx) {
++                  static_target = PANVK_COLOR_ATTACHMENT(i);
++                  break;
++               }
++            }
++         }
++         if (static_target == ~0u)
++            return false; /* Let nir_lower_input_attachments turn this into a texture fetch */
++         nir_def *res;
++         if (static_target < 8) {
++            res = v5_emit_color_tile_load(b, static_target,
++                                          intr->def.num_components,
++                                          intr->def.bit_size,
++                                          dest_type, nir_intrinsic_access(intr),
++                                          iosem);
++         } else {
++            res = v5_emit_zs_tile_load(b, intr, dest_type, iosem);
++         }
++         nir_def_replace(&intr->def, res);
++         return true;
++      }
++
++      nir_def *target = nir_load_input_attachment_target_pan(b, index_ssa);
++      nir_def *load_img, *load_output;
++      nir_push_if(b, nir_ine_imm(b, target, ~0));
++      {
++         nir_def *is_color_att = nir_ilt_imm(b, target, 8);
++         nir_def *load_color, *load_zs;
++         nir_push_if(b, is_color_att);
++         {
++            load_color = v5_emit_dynamic_color_tile_load(
++               b, target, 0, intr->def.num_components, intr->def.bit_size,
++               dest_type, nir_intrinsic_access(intr), iosem);
++         }
++         nir_push_else(b, NULL);
++         {
++            load_zs = v5_emit_zs_tile_load(b, intr, dest_type, iosem);
++         }
++         nir_pop_if(b, NULL);
++         load_output = nir_if_phi(b, load_color, load_zs);
++      }
++      nir_push_else(b, NULL);
++      {
++         nir_instr *load_clone = nir_instr_clone(b->shader, &intr->instr);
++         nir_builder_instr_insert(b, load_clone);
++         load_img = &nir_instr_as_intrinsic(load_clone)->def;
++      }
++      nir_pop_if(b, NULL);
++      nir_def_replace(&intr->def, nir_if_phi(b, load_output, load_img));
++      return true;
++   }
++#else
+    nir_def *target = nir_load_input_attachment_target_pan(b, index_ssa);
+    nir_def *load_img, *load_output;
+ 
+@@ -214,6 +347,7 @@ lower_input_attachment_load(nir_builder *b, nir_intrinsic_instr *intr,
+    nir_pop_if(b, NULL);
+ 
+    nir_def_replace(&intr->def, nir_if_phi(b, load_output, load_img));
++#endif
+ 
+    return true;
+ }
+@@ -226,6 +360,7 @@ panvk_per_arch(nir_lower_input_attachment_loads)(
+ {
+    bool progress = false;
+    struct panvk_lower_input_attachment_load_ctx ia_load_ctx = {
++      .state = state,
+       .ro_color_mask = readonly_color_mask(nir, state),
+    };
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 7d2606e..4d00efe 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1484,6 +1484,16 @@ panvk_compile_shader(struct panvk_device *dev,
+        * uploaded by the hardware.  See panvk_vX_blend.c for details.
+        */
+       NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false);
++#else
++      if (state && state->rp) {
++         enum pipe_format rt_formats[8] = {0};
++         for (unsigned i = 0; i < MIN2(state->rp->color_attachment_count, 8); i++) {
++            if (state->rp->color_attachment_formats[i] != VK_FORMAT_UNDEFINED)
++               rt_formats[i] = vk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
++         }
++         NIR_PASS(_, nir, pan_nir_lower_framebuffer, rt_formats,
++                  pan_raw_format_mask_midgard(rt_formats), 0, false);
++      }
+ #endif
+ 
+       variant->own_bin = true;
+-- 
+2.43.0
+

@@ -1,0 +1,772 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Meizu PRO 5 Mainline Project <m86@meizu-pro5-dev.local>
+Date: Fri, 18 Dec 2026 19:10:00 +0000
+Subject: [PATCH] panfrost,dri: lazy MSAA/ZS BO allocation, 64MB BO cache, and on-chip MSAA resolve
+
+- Defer backing BO allocation for private non-shared MSAA and depth/stencil
+  render attachments until actually written to DRAM or exported.
+- Expand BO cache bucket ceiling from 4 MB to 64 MB.
+- Fold full-surface window-system MSAA resolve blits directly into hardware
+  on-chip MALI_MSAA_AVERAGE writeback.
+- Skip discarded ZS writeback in pan_desc.c, avoid redundant backbuffer blit
+  in dri2.c, invalidate ancillary depth/stencil before MSAA resolve in
+  dri_drawable.c, and mark PAN_DIRTY_STAGE_SHADER on variant switch.
+---
+diff --git a/src/gallium/drivers/panfrost/pan_device.h b/src/gallium/drivers/panfrost/pan_device.h
+--- a/src/gallium/drivers/panfrost/pan_device.h
++++ b/src/gallium/drivers/panfrost/pan_device.h
+@@ -53,7 +53,7 @@
+  * rounded to */
+ 
+ #define MIN_BO_CACHE_BUCKET (12) /* 2^12 = 4KB */
+-#define MAX_BO_CACHE_BUCKET (22) /* 2^22 = 4MB */
++#define MAX_BO_CACHE_BUCKET (26) /* 2^26 = 64MB */
+ 
+ /* Fencepost problem, hence the off-by-one */
+ #define NR_BO_CACHE_BUCKETS (MAX_BO_CACHE_BUCKET - MIN_BO_CACHE_BUCKET + 1)
+diff --git a/src/gallium/drivers/panfrost/pan_resource.h b/src/gallium/drivers/panfrost/pan_resource.h
+--- a/src/gallium/drivers/panfrost/pan_resource.h
++++ b/src/gallium/drivers/panfrost/pan_resource.h
+@@ -145,6 +145,8 @@
+ 
+ void panfrost_resource_context_init(struct pipe_context *pctx);
+ 
++bool panfrost_resource_ensure_bo(struct panfrost_resource *rsrc);
++
+ /* Blitting */
+ 
+ enum panfrost_blitter_op /* bitmask */
+diff --git a/src/gallium/drivers/panfrost/pan_resource.c b/src/gallium/drivers/panfrost/pan_resource.c
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -15,6 +15,8 @@
+ #include "frontend/winsys_handle.h"
+ #include "util/format/u_format.h"
+ #include "util/u_debug_image.h"
++#include "util/simple_mtx.h"
++#include "util/u_atomic.h"
+ #include "util/u_drm.h"
+ #include "util/u_gen_mipmap.h"
+ #include "util/u_memory.h"
+@@ -436,8 +438,8 @@
+    struct panfrost_resource *rsrc = pan_resource(presource);
+    const char *new_label;
+ 
+-   /* We don't manage labels for resources with imported BOs */
+-   if (!rsrc->owns_label)
++   /* We don't manage labels for resources with imported/unallocated BOs */
++   if (!rsrc->owns_label || !rsrc->bo)
+       return;
+ 
+    new_label = panfrost_resource_new_label(rsrc,
+@@ -471,8 +473,12 @@
+    if (handle->type == WINSYS_HANDLE_TYPE_KMS && dev->ro) {
+       return renderonly_get_handle(scanout, handle);
+    } else if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
++      if (!panfrost_resource_ensure_bo(rsrc))
++         return false;
+       handle->handle = panfrost_bo_handle(rsrc->bo);
+    } else if (handle->type == WINSYS_HANDLE_TYPE_FD) {
++      if (!panfrost_resource_ensure_bo(rsrc))
++         return false;
+       int fd = panfrost_bo_export(rsrc->bo);
+ 
+       if (fd < 0)
+@@ -1137,32 +1143,45 @@
+ 
+       so->plane.base = so->bo->ptr.gpu;
+    } else {
+-      /* We create a BO immediately but don't bother mapping, since we don't
+-       * care to map e.g. FBOs which the CPU probably won't touch */
+-      uint32_t flags = PAN_BO_DELAY_MMAP;
+-
+-      /* If the resource is never exported, we can make the BO private. */
+-      if (template->bind & PIPE_BIND_SHARED)
+-         flags |= PAN_BO_SHAREABLE;
++      /* Defer backing BO allocation for private non-shared MSAA and
++       * depth/stencil render attachments. On tile-based Mali GPUs these
++       * are frequently discarded on-chip, resolved on-chip via
++       * MALI_MSAA_AVERAGE, or destroyed on resize before any draw.
++       */
++      bool lazy_bo =
++         template->target != PIPE_BUFFER &&
++         !(template->bind & (PAN_BIND_SHARED_MASK | PIPE_BIND_SHARED)) &&
++         (template->nr_samples > 1 ||
++          (template->bind & PIPE_BIND_DEPTH_STENCIL));
+ 
+-      char *res_label =
+-         panfrost_resource_new_label(so, so->image.props.modifier , NULL);
++      so->constant_stencil = true;
+ 
+-      so->bo =
+-         panfrost_bo_create(dev, so->plane.layout.data_size_B, flags, res_label);
++      if (!lazy_bo) {
++         /* We create a BO immediately but don't bother mapping, since we don't
++          * care to map e.g. FBOs which the CPU probably won't touch */
++         uint32_t flags = PAN_BO_DELAY_MMAP;
++
++         /* If the resource is never exported, we can make the BO private. */
++         if (template->bind & PIPE_BIND_SHARED)
++            flags |= PAN_BO_SHAREABLE;
++
++         char *res_label =
++            panfrost_resource_new_label(so, so->image.props.modifier, NULL);
++
++         so->bo =
++            panfrost_bo_create(dev, so->plane.layout.data_size_B, flags, res_label);
++
++         if (!so->bo) {
++            panfrost_resource_destroy(screen, &so->base);
++            return NULL;
++         }
+ 
+-      if (!so->bo) {
+-         panfrost_resource_destroy(screen, &so->base);
+-         return NULL;
++         so->plane.base = so->bo->ptr.gpu;
++         so->owns_label = true;
+       }
+-
+-      so->plane.base = so->bo->ptr.gpu;
+-
+-      so->constant_stencil = true;
+-      so->owns_label = true;
+    }
+ 
+-   if (drm_is_afbc(so->modifier)) {
++   if (so->bo && drm_is_afbc(so->modifier)) {
+       if (panfrost_resource_init_afbc_headers(so)) {
+          panfrost_resource_destroy(screen, &so->base);
+          return NULL;
+@@ -1177,6 +1196,55 @@
+    return (struct pipe_resource *)so;
+ }
+ 
++static simple_mtx_t pan_lazy_bo_lock = SIMPLE_MTX_INITIALIZER;
++
++bool
++panfrost_resource_ensure_bo(struct panfrost_resource *rsrc)
++{
++   if (likely(p_atomic_read(&rsrc->bo)))
++      return true;
++
++   simple_mtx_lock(&pan_lazy_bo_lock);
++   if (rsrc->bo) {
++      simple_mtx_unlock(&pan_lazy_bo_lock);
++      return true;
++   }
++
++   struct panfrost_device *dev = pan_device(rsrc->base.screen);
++   uint32_t flags = PAN_BO_DELAY_MMAP;
++   if (rsrc->base.bind & PIPE_BIND_SHARED)
++      flags |= PAN_BO_SHAREABLE;
++
++   char *res_label =
++      panfrost_resource_new_label(rsrc, rsrc->image.props.modifier, NULL);
++   struct panfrost_bo *bo =
++      panfrost_bo_create(dev, rsrc->plane.layout.data_size_B, flags, res_label);
++   if (!bo) {
++      free(res_label);
++      simple_mtx_unlock(&pan_lazy_bo_lock);
++      return false;
++   }
++
++   rsrc->plane.base = bo->ptr.gpu;
++   rsrc->owns_label = true;
++   if (drm_is_afbc(rsrc->modifier)) {
++      rsrc->bo = bo;
++      if (panfrost_resource_init_afbc_headers(rsrc)) {
++         rsrc->bo = NULL;
++         rsrc->plane.base = 0;
++         rsrc->owns_label = false;
++         char *lbl = (char *)panfrost_bo_replace_label(bo, "Failed lazy AFBC BO", false);
++         free(lbl);
++         panfrost_bo_unreference(bo);
++         simple_mtx_unlock(&pan_lazy_bo_lock);
++         return false;
++      }
++   }
++   p_atomic_set(&rsrc->bo, bo);
++   simple_mtx_unlock(&pan_lazy_bo_lock);
++   return true;
++}
++
+ /* Default is to create a resource as don't care */
+ 
+ static struct pipe_resource *
+@@ -1532,7 +1600,7 @@
+            !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+            !(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
+            panfrost_box_covers_resource(resource, box) &&
+-           !(rsrc->bo->flags & PAN_BO_SHARED));
++           (!rsrc->bo || !(rsrc->bo->flags & PAN_BO_SHARED)));
+ }
+ 
+ static void *
+@@ -1549,6 +1617,8 @@
+    struct panfrost_resource *rsrc = pan_resource(resource);
+    enum pipe_format format = rsrc->image.props.format;
+    int bytes_per_block = util_format_get_blocksize(format);
++   if (!panfrost_resource_ensure_bo(rsrc))
++      return NULL;
+    struct panfrost_bo *bo = rsrc->bo;
+ 
+    /* Can't map tiled/compressed directly */
+@@ -1862,15 +1932,18 @@
+                               modifier, tmp_rsrc->base.format, 0);
+       rsrc->shadow_image = tmp_rsrc;
+    } else {
+-      if (rsrc->owns_label) {
+-         char *old_label = (char *)panfrost_bo_replace_label(rsrc->bo, "Disposed old modifier BO", false);
+-         free(old_label);
++      if (rsrc->bo) {
++         if (rsrc->owns_label) {
++            char *old_label = (char *)panfrost_bo_replace_label(rsrc->bo, "Disposed old modifier BO", false);
++            free(old_label);
++         }
++         panfrost_bo_unreference(rsrc->bo);
+       }
+-      panfrost_bo_unreference(rsrc->bo);
+ 
+       rsrc->bo = tmp_rsrc->bo;
+-      rsrc->plane.base = rsrc->bo->ptr.gpu;
+-      panfrost_bo_reference(rsrc->bo);
++      rsrc->plane.base = rsrc->bo ? rsrc->bo->ptr.gpu : 0;
++      if (rsrc->bo)
++         panfrost_bo_reference(rsrc->bo);
+ 
+       rsrc->owns_label = tmp_rsrc->owns_label;
+       tmp_rsrc->owns_label = false;
+@@ -2230,7 +2303,7 @@
+ {
+    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
+ 
+-   if (prsrc->afbcp->skip_access_updates)
++   if (prsrc->afbcp->skip_access_updates || !prsrc->bo)
+       return;
+ 
+    if (write) {
+@@ -2432,14 +2505,32 @@
+    rsrc->constant_stencil = true;
+ 
+    /* Handle the glInvalidateFramebuffer case */
+-   if (batch->key.zsbuf.texture == prsrc)
++   bool matched = false;
++   if (batch->key.zsbuf.texture == prsrc) {
+       batch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
++      matched = true;
++   }
+ 
+    for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
+       struct pipe_surface *surf = &batch->key.cbufs[i];
+ 
+-      if (surf->texture == prsrc)
++      if (surf->texture == prsrc) {
+          batch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
++         matched = true;
++      }
++   }
++
++   if (!matched) {
++      struct hash_entry *entry = _mesa_hash_table_search(ctx->writers, rsrc);
++      if (entry) {
++         struct panfrost_batch *wbatch = entry->data;
++         if (wbatch->key.zsbuf.texture == prsrc)
++            wbatch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
++         for (unsigned i = 0; i < wbatch->key.nr_cbufs; ++i) {
++            if (wbatch->key.cbufs[i].texture == prsrc)
++               wbatch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
++         }
++      }
+    }
+ }
+ 
+@@ -2492,6 +2583,8 @@
+     * explicit so we don't try to wallpaper them back and end up with
+     * u_blitter recursion */
+ 
++   if (!panfrost_resource_ensure_bo(rsrc))
++      return false;
+    assert(rsrc->bo);
+    for (unsigned l = base_level + 1; l <= last_level; ++l)
+       BITSET_CLEAR(rsrc->valid.data, l);
+diff --git a/src/gallium/drivers/panfrost/pan_job.h b/src/gallium/drivers/panfrost/pan_job.h
+--- a/src/gallium/drivers/panfrost/pan_job.h
++++ b/src/gallium/drivers/panfrost/pan_job.h
+@@ -168,6 +168,9 @@
+    /* The batch contains a time query. */
+    bool has_time_query;
+ 
++   /* Resolve RT0 directly into key.resolve via hardware MALI_MSAA_AVERAGE. */
++   bool resolve_rt0_to_dst;
++
+    /* Job frontend specific fields. */
+    union {
+       struct panfrost_jm_batch jm;
+@@ -219,6 +222,9 @@
+ void panfrost_flush_writer(struct panfrost_context *ctx,
+                            struct panfrost_resource *rsrc, const char *reason);
+ 
++bool panfrost_batch_try_msaa_resolve(struct panfrost_context *ctx,
++                                     const struct pipe_blit_info *info);
++
+ void panfrost_batch_adjust_stack_size(struct panfrost_batch *batch);
+ 
+ struct panfrost_bo *panfrost_batch_get_scratchpad(struct panfrost_batch *batch,
+diff --git a/src/gallium/drivers/panfrost/pan_job.c b/src/gallium/drivers/panfrost/pan_job.c
+--- a/src/gallium/drivers/panfrost/pan_job.c
++++ b/src/gallium/drivers/panfrost/pan_job.c
+@@ -41,6 +41,12 @@
+ 
+ /* Adds the BO backing surface to a batch if the surface is non-null */
+ 
++static void panfrost_batch_add_bo_old(struct panfrost_batch *batch,
++                                      struct panfrost_bo *bo, uint32_t flags);
++static void panfrost_batch_update_access(struct panfrost_batch *batch,
++                                         struct panfrost_resource *rsrc,
++                                         bool writes);
++
+ static void
+ panfrost_batch_add_surface(struct panfrost_batch *batch,
+                            struct pipe_surface *surf)
+@@ -48,7 +54,22 @@
+    if (surf->texture) {
+       struct panfrost_resource *rsrc = pan_resource(surf->texture);
+       pan_legalize_format(batch->ctx, rsrc, surf->format, true, false);
+-      panfrost_batch_write_rsrc(batch, rsrc, MESA_SHADER_FRAGMENT);
++      pan_resource_update_access(batch->ctx, rsrc, true);
++
++      /* If this surface has a lazily-deferred BO, wait until
++       * panfrost_batch_submit() so discarded or on-chip-resolved
++       * attachments never allocate DRAM.
++       */
++      if (rsrc->bo) {
++         uint32_t access = PAN_BO_ACCESS_WRITE | PAN_BO_ACCESS_FRAGMENT;
++         panfrost_batch_add_bo_old(batch, rsrc->bo, access);
++         if (rsrc->separate_stencil && rsrc->separate_stencil->bo)
++            panfrost_batch_add_bo_old(batch, rsrc->separate_stencil->bo, access);
++         if (rsrc->shadow_image && rsrc->shadow_image->bo)
++            panfrost_batch_add_bo_old(batch, rsrc->shadow_image->bo, access);
++      }
++
++      panfrost_batch_update_access(batch, rsrc, true);
+    }
+ }
+ 
+@@ -294,6 +315,9 @@
+ panfrost_batch_uses_resource(struct panfrost_batch *batch,
+                              struct panfrost_resource *rsrc)
+ {
++   if (!rsrc->bo)
++      return false;
++
+    /* A resource is used iff its current BO is used */
+    uint32_t handle = panfrost_bo_handle(rsrc->bo);
+    unsigned size = util_dynarray_num_elements(&batch->bos, pan_bo_access);
+@@ -361,12 +385,17 @@
+ 
+    pan_resource_update_access(batch->ctx, rsrc, false);
+ 
++   panfrost_resource_ensure_bo(rsrc);
+    panfrost_batch_add_bo_old(batch, rsrc->bo, access);
+ 
+-   if (rsrc->separate_stencil)
++   if (rsrc->separate_stencil) {
++      panfrost_resource_ensure_bo(rsrc->separate_stencil);
+       panfrost_batch_add_bo_old(batch, rsrc->separate_stencil->bo, access);
+-   if (rsrc->shadow_image)
++   }
++   if (rsrc->shadow_image) {
++      panfrost_resource_ensure_bo(rsrc->shadow_image);
+       panfrost_batch_add_bo_old(batch, rsrc->shadow_image->bo, access);
++   }
+ 
+    panfrost_batch_update_access(batch, rsrc, false);
+ }
+@@ -380,12 +409,17 @@
+ 
+    pan_resource_update_access(batch->ctx, rsrc, true);
+ 
++   panfrost_resource_ensure_bo(rsrc);
+    panfrost_batch_add_bo_old(batch, rsrc->bo, access);
+ 
+-   if (rsrc->separate_stencil)
++   if (rsrc->separate_stencil) {
++      panfrost_resource_ensure_bo(rsrc->separate_stencil);
+       panfrost_batch_add_bo_old(batch, rsrc->separate_stencil->bo, access);
+-   if (rsrc->shadow_image)
++   }
++   if (rsrc->shadow_image) {
++      panfrost_resource_ensure_bo(rsrc->shadow_image);
+       panfrost_batch_add_bo_old(batch, rsrc->shadow_image->bo, access);
++   }
+ 
+    panfrost_batch_update_access(batch, rsrc, true);
+ }
+@@ -494,7 +528,11 @@
+       if (!surf->texture)
+          continue;
+ 
+-      struct panfrost_resource *prsrc = pan_resource(surf->texture);
++      struct pipe_resource *rt_tex =
++         (i == 0 && batch->resolve_rt0_to_dst && batch->key.resolve)
++            ? batch->key.resolve
++            : surf->texture;
++      struct panfrost_resource *prsrc = pan_resource(rt_tex);
+       unsigned mask = PIPE_CLEAR_COLOR0 << i;
+ 
+       if (batch->clear & mask) {
+@@ -527,15 +565,17 @@
+       rts[i].last_level = rts[i].first_level = surf->level;
+       rts[i].first_layer = surf->first_layer;
+       rts[i].last_layer = surf->last_layer;
+-      panfrost_set_image_view_planes(&rts[i], surf->texture);
++      panfrost_set_image_view_planes(&rts[i], rt_tex);
+       rts[i].nr_samples =
+          surf->nr_samples ?: MAX2(surf->texture->nr_samples, 1);
+       memcpy(rts[i].swizzle, id_swz, sizeof(rts[i].swizzle));
+       fb->rts[i].crc_valid = &prsrc->valid.crc;
+       fb->rts[i].view = &rts[i];
+ 
+-      /* Preload if the RT is read or updated */
+-      if (!(batch->clear & mask) &&
++      /* Preload if the RT is read or updated (never when resolving RT0
++       * directly into single-sample key.resolve on-chip). */
++      if (!(i == 0 && batch->resolve_rt0_to_dst) &&
++          !(batch->clear & mask) &&
+           ((batch->read & mask) ||
+            ((batch->draws & mask) &&
+             BITSET_TEST(prsrc->valid.data, fb->rts[i].view->first_level))))
+@@ -715,6 +755,44 @@
+    struct pan_image_view rts[8], zs, s;
+ 
+    panfrost_batch_to_fb_info(batch, &fb, rts, &zs, &s, false);
++
++   if (has_frag) {
++      uint32_t fb_access = PAN_BO_ACCESS_WRITE | PAN_BO_ACCESS_FRAGMENT;
++
++      for (unsigned i = 0; i < fb.rt_count; i++) {
++         if (!fb.rts[i].view || (fb.rts[i].discard && !fb.rts[i].preload))
++            continue;
++         struct pipe_resource *rt_tex =
++            (i == 0 && batch->resolve_rt0_to_dst && batch->key.resolve)
++               ? batch->key.resolve
++               : batch->key.cbufs[i].texture;
++         struct panfrost_resource *rt_rsrc = pan_resource(rt_tex);
++         if (!panfrost_resource_ensure_bo(rt_rsrc))
++            goto out;
++         panfrost_batch_add_bo_old(batch, rt_rsrc->bo, fb_access);
++      }
++
++      if (batch->key.zsbuf.texture) {
++         struct panfrost_resource *z_rsrc = pan_resource(batch->key.zsbuf.texture);
++         bool need_z =
++            (fb.zs.view.zs && (!fb.zs.discard.z || fb.zs.preload.z)) ||
++            (!z_rsrc->separate_stencil && fb.zs.view.s &&
++             (!fb.zs.discard.s || fb.zs.preload.s));
++         if (need_z) {
++            if (!panfrost_resource_ensure_bo(z_rsrc))
++               goto out;
++            panfrost_batch_add_bo_old(batch, z_rsrc->bo, fb_access);
++         }
++         if (z_rsrc->separate_stencil && fb.zs.view.s &&
++             (!fb.zs.discard.s || fb.zs.preload.s)) {
++            if (!panfrost_resource_ensure_bo(z_rsrc->separate_stencil))
++               goto out;
++            panfrost_batch_add_bo_old(batch, z_rsrc->separate_stencil->bo,
++                                      fb_access);
++         }
++      }
++   }
++
+    panfrost_emit_tile_map(batch, &fb);
+ 
+    ret = screen->vtbl.submit_batch(batch, &fb);
+@@ -738,6 +816,11 @@
+          ctx->base.screen, batch->key.cbufs[i].texture, 0, NULL);
+    }
+ 
++   if (batch->resolve_rt0_to_dst && batch->key.resolve) {
++      panfrost_resource_set_damage_region(
++         ctx->base.screen, batch->key.resolve, 0, NULL);
++   }
++
+ out:
+    panfrost_batch_cleanup(ctx, batch);
+ }
+@@ -778,6 +861,121 @@
+    }
+ }
+ 
++/* Fold a full-surface window-system MSAA resolve blit directly into the
++ * pending scene batch via hardware on-chip MALI_MSAA_AVERAGE writeback.
++ * Avoids allocating and writing/reading the 4x MSAA color buffer in DRAM.
++ */
++bool
++panfrost_batch_try_msaa_resolve(struct panfrost_context *ctx,
++                                const struct pipe_blit_info *info)
++{
++   struct panfrost_device *dev = pan_device(ctx->base.screen);
++   if (dev->arch < 5)
++      return false;
++
++   struct pipe_resource *src_res = info->src.resource;
++   struct pipe_resource *dst_res = info->dst.resource;
++   if (!src_res || !dst_res || src_res == dst_res)
++      return false;
++   if (src_res->nr_samples <= 1 || dst_res->nr_samples > 1)
++      return false;
++   if (info->src.level != 0 || info->dst.level != 0)
++      return false;
++   if (src_res->width0 != dst_res->width0 ||
++       src_res->height0 != dst_res->height0)
++      return false;
++   if (info->src.box.x != 0 || info->src.box.y != 0 || info->src.box.z != 0 ||
++       info->src.box.width != (int)src_res->width0 ||
++       info->src.box.height != (int)src_res->height0 ||
++       info->src.box.depth != 1)
++      return false;
++   if (info->dst.box.x != 0 || info->dst.box.y != 0 || info->dst.box.z != 0 ||
++       info->dst.box.width != (int)dst_res->width0 ||
++       info->dst.box.height != (int)dst_res->height0 ||
++       info->dst.box.depth != 1)
++      return false;
++   if (info->mask != PIPE_MASK_RGBA || info->scissor_enable ||
++       info->alpha_blend || info->render_condition_enable)
++      return false;
++   if (info->src.format != info->dst.format ||
++       dst_res->format != info->dst.format)
++      return false;
++
++   struct panfrost_resource *src = pan_resource(src_res);
++   struct panfrost_resource *dst = pan_resource(dst_res);
++
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->writers, src);
++   if (!entry)
++      return false;
++
++   struct panfrost_batch *batch = entry->data;
++   if (batch->key.nr_cbufs != 1 || batch->key.cbufs[0].texture != src_res)
++      return false;
++   if (batch->key.cbufs[0].level != 0 ||
++       batch->key.cbufs[0].first_layer != 0 ||
++       batch->key.cbufs[0].last_layer != 0 ||
++       batch->key.cbufs[0].format != info->dst.format)
++      return false;
++   if (batch->key.resolve != dst_res)
++      return false;
++   if (batch->compute_count > 0 || !panfrost_has_fragment_job(batch))
++      return false;
++   if (!(batch->resolve & PIPE_CLEAR_COLOR0))
++      return false;
++   if (batch->read & PIPE_CLEAR_COLOR0)
++      return false;
++   if (!(batch->clear & PIPE_CLEAR_COLOR0) &&
++       (batch->draws & PIPE_CLEAR_COLOR0) &&
++       BITSET_TEST(src->valid.data, 0))
++      return false;
++   if (src->damage.tile_map.enable || dst->damage.tile_map.enable)
++      return false;
++   if (src->damage.extent.minx != 0 || src->damage.extent.miny != 0 ||
++       src->damage.extent.maxx < src_res->width0 ||
++       src->damage.extent.maxy < src_res->height0)
++      return false;
++   if (dst->damage.extent.minx != 0 || dst->damage.extent.miny != 0 ||
++       dst->damage.extent.maxx < dst_res->width0 ||
++       dst->damage.extent.maxy < dst_res->height0)
++      return false;
++   if (_mesa_hash_table_search(ctx->writers, dst))
++      return false;
++   if (dst->image.props.nr_samples != 1)
++      return false;
++   if (panfrost_batch_uses_resource(batch, dst))
++      return false;
++   if (src->bo) {
++      uint32_t handle = panfrost_bo_handle(src->bo);
++      unsigned size = util_dynarray_num_elements(&batch->bos, pan_bo_access);
++      if (handle < size &&
++          (*util_dynarray_element(&batch->bos, pan_bo_access, handle) &
++           PAN_BO_ACCESS_READ))
++         return false;
++   }
++
++   unsigned batch_idx = panfrost_batch_idx(batch);
++   unsigned i;
++   foreach_batch(ctx, i) {
++      if (i == batch_idx)
++         continue;
++      if (panfrost_batch_uses_resource(&ctx->batches.slots[i], dst))
++         return false;
++   }
++
++   enum pipe_format dst_view_format = util_format_linear(info->dst.format);
++   pan_legalize_format(ctx, dst, dst_view_format, true, false);
++
++   /* Re-validate batch survived any legalization flush. */
++   entry = _mesa_hash_table_search(ctx->writers, src);
++   if (!entry || entry->data != batch)
++      return false;
++
++   batch->resolve_rt0_to_dst = true;
++   panfrost_batch_submit(ctx, batch);
++   BITSET_CLEAR(src->valid.data, 0);
++   return true;
++}
++
+ void
+ panfrost_flush_batches_accessing_rsrc(struct panfrost_context *ctx,
+                                       struct panfrost_resource *rsrc,
+diff --git a/src/gallium/drivers/panfrost/pan_blit.c b/src/gallium/drivers/panfrost/pan_blit.c
+--- a/src/gallium/drivers/panfrost/pan_blit.c
++++ b/src/gallium/drivers/panfrost/pan_blit.c
+@@ -86,6 +86,9 @@
+    if (!util_blitter_is_blit_supported(ctx->blitter, info))
+       UNREACHABLE("Unsupported blit\n");
+ 
++   if (panfrost_batch_try_msaa_resolve(ctx, info))
++      return;
++
+    /* Legalize here because it could trigger a recursive blit otherwise */
+    struct panfrost_resource *src = pan_resource(info->src.resource);
+    enum pipe_format src_view_format = util_format_linear(info->src.format);
+diff --git a/src/gallium/drivers/panfrost/pan_cmdstream.c b/src/gallium/drivers/panfrost/pan_cmdstream.c
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1683,7 +1683,6 @@
+    struct panfrost_context *ctx = pan_context(pctx);
+    struct panfrost_resource *prsrc = (struct panfrost_resource *)texture;
+    enum pipe_format format = so->base.format;
+-   assert(prsrc->bo);
+ 
+    bool is_shadow = false;
+    /* Format to access the stencil/depth portion of a Z32_S8 texture */
+@@ -1700,6 +1699,8 @@
+       format = texture->format;
+       is_shadow = true;
+    }
++   panfrost_resource_ensure_bo(prsrc);
++   assert(prsrc->bo);
+ 
+    so->texture_bo = prsrc->plane.base;
+    so->texture_size = prsrc->plane.layout.data_size_B;
+@@ -2981,10 +2982,26 @@
+ 
+    struct pipe_framebuffer_state *fb = &batch->key;
+ 
+-   for (unsigned i = 0; i < fb->nr_cbufs; ++i)
+-      panfrost_initialize_surface(batch, &fb->cbufs[i]);
++   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
++      if (i == 0 && batch->resolve_rt0_to_dst && fb->resolve) {
++         struct panfrost_resource *dst_rsrc = pan_resource(fb->resolve);
++         BITSET_SET(dst_rsrc->valid.data, 0);
++      } else if (!pfb->rts[i].discard) {
++         panfrost_initialize_surface(batch, &fb->cbufs[i]);
++      }
++   }
+ 
+-   panfrost_initialize_surface(batch, &fb->zsbuf);
++   if (fb->zsbuf.texture) {
++      struct panfrost_resource *z_rsrc = pan_resource(fb->zsbuf.texture);
++      if (!pfb->zs.discard.z ||
++          (!z_rsrc->separate_stencil && !pfb->zs.discard.s)) {
++         BITSET_SET(z_rsrc->valid.data, fb->zsbuf.level);
++         if (z_rsrc->shadow_image)
++            BITSET_SET(z_rsrc->shadow_image->valid.data, fb->zsbuf.level);
++      }
++      if (z_rsrc->separate_stencil && !pfb->zs.discard.s)
++         BITSET_SET(z_rsrc->separate_stencil->valid.data, fb->zsbuf.level);
++   }
+ 
+    /* The passed tile coords can be out of range in some cases, so we need
+     * to clamp them to the framebuffer size to avoid a TILE_RANGE_FAULT.
+@@ -3347,7 +3364,13 @@
+        (prev_prim != new_prim) ||
+        (PAN_ARCH <= 5 && ctx->uncompiled[MESA_SHADER_FRAGMENT] &&
+         ctx->uncompiled[MESA_SHADER_FRAGMENT]->num_spec_preds > 0)) {
++      struct panfrost_compiled_shader *prev_fs =
++         ctx->prog[MESA_SHADER_FRAGMENT];
+       panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
++      if (ctx->prog[MESA_SHADER_FRAGMENT] != prev_fs) {
++         ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
++         ctx->dirty |= PAN_DIRTY_TLS_SIZE;
++      }
+    }
+ }
+ 
+diff --git a/src/panfrost/lib/pan_desc.c b/src/panfrost/lib/pan_desc.c
+--- a/src/panfrost/lib/pan_desc.c
++++ b/src/panfrost/lib/pan_desc.c
+@@ -507,7 +507,7 @@
+                                  : MALI_MSAA_SINGLE;
+    }
+ 
+-   if (fb->zs.view.zs) {
++   if (fb->zs.view.zs && !fb->zs.discard.z) {
+       const struct pan_image_plane_ref pref =
+          pan_image_view_get_zs_plane(fb->zs.view.zs);
+       const struct pan_mod_handler *mod_handler = pref.image->mod_handler;
+@@ -523,7 +523,7 @@
+       pan_merge(&desc, &zs_part, ZS_CRC_EXTENSION);
+    }
+ 
+-   if (fb->zs.view.s) {
++   if (fb->zs.view.s && !fb->zs.discard.s) {
+       const struct pan_image_plane_ref pref =
+          pan_image_view_get_s_plane(fb->zs.view.s);
+       const struct pan_mod_handler *mod_handler = pref.image->mod_handler;
+diff --git a/src/gallium/frontends/dri/dri2.c b/src/gallium/frontends/dri/dri2.c
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -348,9 +348,12 @@
+                 * to the gallium frontend.
+                 *
+                 */
+-               dri_pipe_blit(ctx->st->pipe,
+-                             drawable->msaa_textures[statt],
+-                             drawable->textures[statt]);
++               if (statt == ST_ATTACHMENT_FRONT_LEFT ||
++                   ctx->is_shared_buffer_bound) {
++                  dri_pipe_blit(ctx->st->pipe,
++                                drawable->msaa_textures[statt],
++                                drawable->textures[statt]);
++               }
+             }
+          }
+          else {
+diff --git a/src/gallium/frontends/dri/dri_drawable.c b/src/gallium/frontends/dri/dri_drawable.c
+--- a/src/gallium/frontends/dri/dri_drawable.c
++++ b/src/gallium/frontends/dri/dri_drawable.c
+@@ -424,6 +424,18 @@
+     */
+    _mesa_glthread_finish(st->ctx);
+ 
++   /* Invalidate ancillary depth/stencil BEFORE the MSAA color resolve blit
++    * flushes the scene batch, so tile-based GPUs can discard depth/stencil
++    * on-chip without allocating or writing it to DRAM.
++    */
++   if (pipe->invalidate_resource &&
++       (args->flags & __DRI2_FLUSH_INVALIDATE_ANCILLARY)) {
++      if (args->drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL])
++         pipe->invalidate_resource(pipe, args->drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL]);
++      if (args->drawable->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL])
++         pipe->invalidate_resource(pipe, args->drawable->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL]);
++   }
++
+    if (args->drawable->stvis.samples > 1 &&
+        (args->reason == __DRI2_THROTTLE_SWAPBUFFER ||
+         args->reason == __DRI2_NOTHROTTLE_SWAPBUFFER ||
+@@ -445,14 +457,6 @@
+ 
+    dri_postprocessing(args->ctx, args->drawable, ST_ATTACHMENT_BACK_LEFT);
+ 
+-   if (pipe->invalidate_resource &&
+-       (args->flags & __DRI2_FLUSH_INVALIDATE_ANCILLARY)) {
+-      if (args->drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL])
+-         pipe->invalidate_resource(pipe, args->drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL]);
+-      if (args->drawable->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL])
+-         pipe->invalidate_resource(pipe, args->drawable->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL]);
+-   }
+-
+    if (args->ctx->hud) {
+       hud_run(args->ctx->hud, args->ctx->st->cso_context,
+               args->drawable->textures[ST_ATTACHMENT_BACK_LEFT]);

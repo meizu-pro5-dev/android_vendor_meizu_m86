@@ -1,0 +1,63 @@
+From 0e7dbadf9fedafb635f4785f4df4b2a7522e13ac Mon Sep 17 00:00:00 2001
+From: panvk-v5-port <panvk@local>
+Date: Sun, 20 Dec 2026 20:11:43 +0000
+Subject: [PATCH 08/15] panvk/v5: expose 2 GPU queues for HWUI, fix bd_count
+ alloc, guard demote/dualSrcBlend
+
+---
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c     | 2 +-
+ src/panfrost/vulkan/panvk_physical_device.c    | 2 +-
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 4 ++--
+ 3 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 82a421b..81b637d 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -264,7 +264,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
+    const struct panvk_shader_variant *fs =
+       panvk_shader_only_variant(get_fs(cmdbuf));
+    const struct pan_shader_info *fs_info = fs ? &fs->info : NULL;
+-   uint32_t bd_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
++   uint32_t bd_count = MAX2(cmdbuf->state.gfx.render.fb.layout.rt_count, 1);
+    bool test_s = has_stencil_att(cmdbuf) && ds->stencil.test_enable;
+    bool test_z = has_depth_att(cmdbuf) && ds->depth.test_enable;
+    bool writes_z = writes_depth(cmdbuf);
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 4c73c87..8a84545 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -574,7 +574,7 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
+             VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+          /* On v10+ we can support up to 127 queues but this causes timeout on
+             some CTS tests */
+-         .queueCount = arch >= 10 ? 2 : 1,
++         .queueCount = (arch == 5 || arch >= 10) ? 2 : 1,
+          .timestampValidBits =
+             arch >= 10 &&
+                   physical_device->kmod.dev->props.gpu_can_query_timestamp
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index ccd8df5..b5b03ee 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -187,7 +187,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_scalar_block_layout = true,
+       .EXT_separate_stencil_usage = true,
+       .EXT_shader_module_identifier = true,
+-      .EXT_shader_demote_to_helper_invocation = true,
++      .EXT_shader_demote_to_helper_invocation = PAN_ARCH >= 6,
+       .EXT_shader_replicated_composites = true,
+       .EXT_shader_stencil_export = true,
+       .EXT_shader_subgroup_ballot = PAN_ARCH >= 6,
+@@ -276,7 +276,7 @@ panvk_per_arch(get_physical_device_features)(
+       .geometryShader = false,
+       .tessellationShader = false,
+       .sampleRateShading = true,
+-      .dualSrcBlend = true,
++      .dualSrcBlend = PAN_ARCH >= 6,
+       .logicOp = true,
+       .multiDrawIndirect = PAN_ARCH >= 10,
+       .drawIndirectFirstInstance = true,
+-- 
+2.43.0
+

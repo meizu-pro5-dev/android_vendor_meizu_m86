@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Meizu PRO 5 Mainline Project <m86@meizu-pro5-dev.local>
+Date: Fri, 18 Dec 2026 11:00:00 +0000
+Subject: [PATCH] util/disk_cache: add Android per-app fallback when EGL blob cache is inactive
+
+When an Android process uses OpenGL ES / Vulkan outside ActivityThread's
+EGL_ANDROID_blob_cache (so cache->path_init_failed is true and no
+com.android.opengl.shaders_cache exists), lazily initialize a per-app
+64 MiB multi-file shader disk cache under /data/user[_de]/<uid>/<pkg>/cache/mesa_shader_cache.
+---
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index d86153a..1bc34b7 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -47,6 +47,11 @@
+ #include "util/ralloc.h"
+ #include "util/compiler.h"
+ #include "util/log.h"
++#include "util/detect_os.h"
++#if DETECT_OS_ANDROID
++#include <unistd.h>
++#include "util/simple_mtx.h"
++#endif
+ 
+ #include "disk_cache.h"
+ #include "disk_cache_os.h"
+@@ -560,11 +565,141 @@ blob_get_compressed(struct disk_cache *cache, const cache_key key,
+    return data;
+ }
+ 
++#if DETECT_OS_ANDROID
++static simple_mtx_t android_fallback_mtx = SIMPLE_MTX_INITIALIZER;
++
++static bool
++disk_cache_android_fallback_init_locked(struct disk_cache *cache)
++{
++   if (!cache->path_init_failed)
++      return true;
++
++   uid_t uid = getuid();
++   unsigned user_id = (unsigned)(uid / 100000);
++   unsigned app_id = (unsigned)(uid % 100000);
++   if (app_id < 10000)
++      return false;
++
++   int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++   if (fd < 0)
++      return false;
++
++   char pkg[256];
++   ssize_t n = read(fd, pkg, sizeof(pkg) - 1);
++   close(fd);
++   if (n <= 0)
++      return false;
++   pkg[n] = '\0';
++
++   /* Strip process suffix (e.g. com.pkg:remote -> com.pkg) */
++   char *colon = strchr(pkg, ':');
++   if (colon)
++      *colon = '\0';
++
++   bool has_dot = false;
++   size_t len = strlen(pkg);
++   if (len < 3 || len > 180)
++      return false;
++   for (size_t i = 0; i < len; i++) {
++      unsigned char ch = (unsigned char)pkg[i];
++      if (ch == '.')
++         has_dot = true;
++      else if (!(isalnum(ch) || ch == '_' || ch == '-'))
++         return false;
++   }
++   if (!has_dot)
++      return false;
++
++   char base_dir[320];
++   snprintf(base_dir, sizeof(base_dir), "/data/user_de/%u/%s/cache", user_id, pkg);
++   if (access(base_dir, W_OK | X_OK) != 0) {
++      snprintf(base_dir, sizeof(base_dir), "/data/user/%u/%s/cache", user_id, pkg);
++      if (access(base_dir, W_OK | X_OK) != 0)
++         return false;
++   }
++
++   /* If Android's EGL FileBlobCache already persisted a shader cache file
++    * for this app (normal Java/ActivityThread apps), keep using Android's
++    * EGL_ANDROID_blob_cache instead of duplicating it. */
++   if (cache->blob_put_cb && cache->blob_get_cb) {
++      char android_cache[384];
++      snprintf(android_cache, sizeof(android_cache),
++               "%s/com.android.opengl.shaders_cache", base_dir);
++      if (access(android_cache, F_OK) == 0)
++         return false;
++   }
++
++   char cache_dir[384];
++   snprintf(cache_dir, sizeof(cache_dir), "%s/mesa_shader_cache", base_dir);
++   if (mkdir(cache_dir, 0755) != 0 && errno != EEXIST)
++      return false;
++
++   void *local = ralloc_context(NULL);
++   if (!local)
++      return false;
++
++   char *dup_path = ralloc_strdup(cache, cache_dir);
++   if (!dup_path) {
++      ralloc_free(local);
++      return false;
++   }
++
++   cache->path = dup_path;
++   if (!disk_cache_mmap_cache_index(local, cache)) {
++      ralloc_free(dup_path);
++      cache->path = NULL;
++      ralloc_free(local);
++      return false;
++   }
++
++   cache->type = DISK_CACHE_MULTI_FILE;
++   cache->max_size = 64 * 1024 * 1024;
++   cache->stats.enabled = debug_get_bool_option("MESA_SHADER_CACHE_SHOW_STATS", false);
++   if (!disk_cache_init_queue(cache)) {
++      disk_cache_destroy_mmap(cache);
++      ralloc_free(dup_path);
++      cache->path = NULL;
++      cache->type = DISK_CACHE_NONE;
++      ralloc_free(local);
++      return false;
++   }
++
++   cache->path_init_failed = false;
++   ralloc_free(local);
++   mesa_logi("disk_cache: Android EGL blob cache unavailable, using fallback %s\n",
++             cache->path);
++   return true;
++}
++
++static inline void
++disk_cache_maybe_init_android_fallback(struct disk_cache *cache)
++{
++   if (likely(!cache->path_init_failed ||
++              p_atomic_read_relaxed(&cache->android_fallback_tried)))
++      return;
++
++   simple_mtx_lock(&android_fallback_mtx);
++   if (cache->path_init_failed && !cache->android_fallback_tried) {
++      if (disk_cache_android_fallback_init_locked(cache)) {
++         cache->blob_put_cb = NULL;
++         cache->blob_get_cb = NULL;
++      }
++      p_atomic_set(&cache->android_fallback_tried, true);
++   }
++   simple_mtx_unlock(&android_fallback_mtx);
++}
++#else
++static inline void
++disk_cache_maybe_init_android_fallback(struct disk_cache *cache) {}
++#endif
++
+ void
+ disk_cache_put(struct disk_cache *cache, const cache_key key,
+                const void *data, size_t size,
+                struct cache_item_metadata *cache_item_metadata)
+ {
++   disk_cache_maybe_init_android_fallback(cache);
++
+    if (!util_queue_is_initialized(&cache->cache_queue))
+       return;
+ 
+@@ -583,6 +718,8 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
+                       void *data, size_t size,
+                       struct cache_item_metadata *cache_item_metadata)
+ {
++   disk_cache_maybe_init_android_fallback(cache);
++
+    if (!util_queue_is_initialized(&cache->cache_queue)) {
+       free(data);
+       return;
+@@ -601,6 +738,8 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
+ void *
+ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
+ {
++   disk_cache_maybe_init_android_fallback(cache);
++
+    void *buf = NULL;
+ 
+    if (size)
+@@ -636,6 +775,7 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
+ void
+ disk_cache_put_key(struct disk_cache *cache, const cache_key key)
+ {
++   disk_cache_maybe_init_android_fallback(cache);
+    const uint32_t *key_chunk = (const uint32_t *) key;
+    int i = CPU_TO_LE32(*key_chunk) & CACHE_INDEX_KEY_MASK;
+    unsigned char *entry;
+@@ -663,6 +803,7 @@ disk_cache_put_key(struct disk_cache *cache, const cache_key key)
+ bool
+ disk_cache_has_key(struct disk_cache *cache, const cache_key key)
+ {
++   disk_cache_maybe_init_android_fallback(cache);
+    const uint32_t *key_chunk = (const uint32_t *) key;
+    int i = CPU_TO_LE32(*key_chunk) & CACHE_INDEX_KEY_MASK;
+    unsigned char *entry;
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 8950839..cb22696 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -61,6 +61,7 @@ struct disk_cache {
+    /* The path to the cache directory. */
+    char *path;
+    bool path_init_failed;
++   bool android_fallback_tried;
+ 
+    /* Thread queue for compressing and writing cache entries to disk */
+    struct util_queue cache_queue;
