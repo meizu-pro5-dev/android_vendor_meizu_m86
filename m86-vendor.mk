@@ -18,7 +18,15 @@ PRODUCT_COPY_FILES += \
     $(VENDOR_PATH)/vendor/firmware/brcm/BCM4349B1.hcd:$(TARGET_COPY_OUT_VENDOR)/firmware/brcm/BCM4349B1.hcd \
     $(VENDOR_PATH)/vendor/firmware/s5p-mfc-v9.fw:$(TARGET_COPY_OUT_VENDOR)/firmware/s5p-mfc-v9.fw \
     $(VENDOR_PATH)/vendor/firmware/audience-es705-fw.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/audience-es705-fw.bin \
-    $(VENDOR_PATH)/vendor/firmware/modem.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.bin
+    $(VENDOR_PATH)/vendor/firmware/modem.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.bin \
+    $(VENDOR_PATH)/vendor/firmware/tfa9890/coldboot.patch:$(TARGET_COPY_OUT_VENDOR)/firmware/tfa9890/coldboot.patch \
+    $(VENDOR_PATH)/vendor/firmware/tfa9890/TFA9890_N1C3_2_1_1.patch:$(TARGET_COPY_OUT_VENDOR)/firmware/tfa9890/TFA9890_N1C3_2_1_1.patch \
+    $(VENDOR_PATH)/vendor/firmware/tfa9890/TFA9890_N1B12_N1C3_v3.config:$(TARGET_COPY_OUT_VENDOR)/firmware/tfa9890/TFA9890_N1B12_N1C3_v3.config \
+    $(VENDOR_PATH)/vendor/firmware/tfa9890/MZ_M86_speaker.speaker:$(TARGET_COPY_OUT_VENDOR)/firmware/tfa9890/MZ_M86_speaker.speaker \
+    $(VENDOR_PATH)/vendor/firmware/tfa9890/music_preset_0.preset:$(TARGET_COPY_OUT_VENDOR)/firmware/tfa9890/music_preset_0.preset \
+    $(VENDOR_PATH)/vendor/firmware/tfa9890/music_eq_0.eq.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/tfa9890/music_eq_0.eq.bin \
+    $(VENDOR_PATH)/vendor/firmware/tfa9890/speech_preset_0.preset:$(TARGET_COPY_OUT_VENDOR)/firmware/tfa9890/speech_preset_0.preset \
+    $(VENDOR_PATH)/vendor/firmware/tfa9890/speech_eq_0.eq.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/tfa9890/speech_eq_0.eq.bin
 
 # Trustonic MobiCore (t-base 302A) Flyme 8.0.5.0A signed Trustlets & Secure Drivers (MCLF, non-ELF)
 #   020a...drbin : Exynos SecDrv (TZASC / SSS / HDCP / secmem)
