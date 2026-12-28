@@ -2,7 +2,7 @@
 
 All patches in this directory are **100% lossless** (no forced `highp` precision downgrades) and **MIT-licensed** generic hardware/Android improvements for ARM Mali Midgard (`PAN_ARCH == 5`, Mali-T760/T860/T880).
 
-## Patch Sequence (22 commits, `git am --3way` ready)
+## Patch Sequence (23 commits, `git am --3way` ready)
 
 ### Stage 1: Panfrost GLES 3.1 + Midgard Compiler Foundation (`0001`–`0006`)
 1. `0001-panfrost-enable-AMD_gpu_shader_half_float-on-GLES31.patch` — Expose `GL_AMD_gpu_shader_half_float` on ES 3.1 + safe FP16 `ddx`/`ddy` lowering.
@@ -12,12 +12,13 @@ All patches in this directory are **100% lossless** (no forced `highp` precision
 5. `0005-panfrost-midgard-r22p0-ra-and-subreg-packing.patch` — `r22p0`-inspired 24/48-perm sub-register packing, mixed FP16/FP32 packing, `R0` writeout liveness leak fix, 8x8 squeeze-matrix RA, zero-TLS `LD_UBO` rematerialization, LDST scoreboard & read-bank conflict avoidance (`MIDGARD_RA_LEGACY=1` escape hatch).
 6. `0006-glsl-accept-version-320-es-as-310-es-on-es31-drivers.patch` — Accept `#version 320 es` shaders as GLSL ES 3.10 on ES 3.1-only drivers while honestly reporting GLES 3.1.
 
-### Stage 2: `panvk-v5` Vulkan 1.3 Driver & Lossless Performance Waves (`0007`–`0022`)
+### Stage 2: `panvk-v5` Vulkan 1.3 Driver & Lossless Performance Waves (`0007`–`0023`)
 Preserves all original development commits verbatim on top of Stage 1:
 - `0007`–`0015`: Midgard `PAN_ARCH == 5` Vulkan core bring-up, compiler fixes, tilebuffer input attachments, 2 GPU queues, Android AHB/DMA-BUF WSI.
 - `0016`: Vulkan 1.3 promotion with spec-compliant `subgroupSize=1` lowering.
 - `0017`–`0021`: Wave 1–5 lossless CPU/GPU performance optimizations (per-batch BO tracking, UBO `u0..u15` + 16B `vec4` vectorization, 4-slot tiler heap ring, AFBC + CRC transaction elimination, float-only `RelaxedPrecision` FP16, `VkPipelineCache` incremental serialization, tilebuffer hazard fix, dry-run-gated zero-loop cold spill to unlock 128 threads/core, read-only stencil scissor tightening).
 - `0022`: JM queue submit fix preserving wait semaphores on zero-batch / empty-cmdbuf submits (fixes Android HWUI `dequeue_fence` / `fenceWait` drop and scroll tearing).
+- `0023`: Align `panvk_vX_shader.c::lower_load_push_consts()` `nir_opt_peephole_select` with Midgard's fragment guard (`limit=6, expensive_alu_ok=false` for `PAN_ARCH <= 5 && MESA_SHADER_FRAGMENT`), preventing premature branch flattening before `midgard_compile_shader_nir()` (eliminates 21/22 1-thread fragment shaders in HyperOS 4 Impeller and ~2× faster GPU fragment passes).
 
 ## Upstream Acknowledgements
 

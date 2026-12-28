@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Meizu PRO 5 Mainline Project <m86@meizu-pro5-dev.local>
+Date: Tue, 29 Dec 2026 01:07:45 +0800
+Subject: [PATCH] panvk/v5: limit peephole_select for Midgard fragment shaders
+
+In lower_load_push_consts(), panvk unconditionally ran
+nir_opt_peephole_select with limit=64 and expensive_alu_ok=true before
+handing NIR to midgard_compile_shader_nir(). That bypassed Midgard's own
+fragment-shader guard (limit=6, expensive_alu_ok=false) in
+midgard_compile.c::optimise_nir() (added in Wave 5), flattening up to
+70% of early-out branches in complex UI/Impeller fragment shaders and
+pushing register pressure from 6-8 work regs to 9-11 regs (dropping
+hardware occupancy from 2 threads/core to 1 thread/core).
+
+On Mali-T760 MP8 (Meizu PRO 5 / HyperOS 4 Flutter Impeller Recents),
+aligning lower_load_push_consts() with Midgard's fragment guard
+eliminates 21/22 1-thread fragment shaders with zero new TLS spills,
+cutting GPU fragment pass time by ~2x (Horizontal Recents 40.3 ->
+60.96 FPS, Vertical 23.9 -> 44.74 FPS, Stacked 8.6 -> 15.80 FPS).
+
+Non-fragment stages and PAN_ARCH >= 6 (Bifrost/Valhall) are unchanged.
+---
+ src/panfrost/vulkan/panvk_vX_shader.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 8680217..8008dcf 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -892,9 +892,20 @@ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
+       NIR_PASS(progress, nir, nir_opt_dead_cf);
+       NIR_PASS(progress, nir, nir_opt_cse);
+ 
++      /* Midgard (PAN_ARCH <= 5) fragment shaders have only 8 work registers
++       * at 2 threads/core (128 threads/core).  Flattening large if/else
++       * branches with limit=64 / expensive_alu_ok=true before
++       * midgard_compile_shader_nir() bypasses Midgard's own fragment
++       * limit=6 guard in optimise_nir(), ballooning live register pressure
++       * from 6-8 to 9-11 regs (1 thread/core) and executing dead branches
++       * unconditionally.  Keep fragment peephole_select aligned with
++       * midgard_compile.c while leaving VS/CS and Bifrost/Valhall unchanged.
++       */
+       nir_opt_peephole_select_options peephole_select_options = {
+-         .limit = 64,
+-         .expensive_alu_ok = true,
++         .limit =
++            (PAN_ARCH <= 5 && nir->info.stage == MESA_SHADER_FRAGMENT) ? 6 : 64,
++         .expensive_alu_ok =
++            !(PAN_ARCH <= 5 && nir->info.stage == MESA_SHADER_FRAGMENT),
+       };
+       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
+       NIR_PASS(progress, nir, nir_opt_algebraic);
+-- 
+2.50.1 (Apple Git-155)
+

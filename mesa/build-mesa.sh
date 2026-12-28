@@ -9,7 +9,7 @@
 #
 # Never modifies $AOSP_DIR: copies external/mesa3d (or clones MESA_GIT_URL)
 # and external/libdrm into $WORK_DIR first, then applies open-source patches
-# from ./patches/ (M1-M6a + panvk-v5 0007..0022) via `git am --3way`.
+# from ./patches/ (M1-M6a + panvk-v5 0007..0023) via `git am --3way`.
 #
 # Optional local-only patches (e.g. M6b under gitignored local-patches/mesa)
 # can be layered without touching the open-source stack via:

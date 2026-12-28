@@ -1,18 +1,18 @@
 # Meizu PRO 5 (m86) Mesa3D Panfrost GLES 3.1 + panvk-v5 Vulkan 1.3 Build Manifest
 base_source: aosp-mesa3d:875160ed32cc5bc32777fa04870a0a57ed38c987
-stack_sha256: e6ea9a3da1040d296653cba6a0d41d0257b96e3b61ee00cfd1c3176152a1f19e
+stack_sha256: ad7553d9cd4bd94f0f2592b6673a4c9d31fa5566e9fc716a935dc00b32e28094
 ndk: android-ndk-r27c (android_api=35)
-open_source_patches: 22
+open_source_patches: 23
 local_extra_patches: 0
 
 ## Output Binaries (SHA256)
 15771aecb6d4ba93ab9d8f6ae8fd0bc6ce6b118307dc85dba3ca1609102acb09      369360  arm64/libEGL_mesa.so
 3b6ce0ffbc1c51d31bcdbf306033cc773f1bd858dcddd51561e2055fb3c5f2ca       25520  arm64/libGLESv1_CM_mesa.so
 b0ccfbdb9bd60b57d77602a8e27ca17152f531709a516837d2c8feb59c2d075f       60512  arm64/libGLESv2_mesa.so
-667354b05fe1672fde8949f5cc089a2695bea56f92f8f1297213db1c0efb551f    18832568  arm64/libgallium_dri.so
-a1c1f068e4ef90dc09ac5150271c9ace89fca203a3389b8fdafd85891dd79922    16175968  arm64/vulkan.exynos7420.so
+4694536466cf9035a15838f8e4860e0a2f0767cd96b65abc61a9c3c337a5390a    18832568  arm64/libgallium_dri.so
+67205b273417a2e5e2de1ee5a92868a1bebe8d31de1fdc621a6a16e2c5bd7dd5    16176032  arm64/vulkan.exynos7420.so
 cbe3aa3a031d6fa7f7e8f80ae384963fdd9dd23f9fee3d1e7174bcf6d617b3f5      274644  arm/libEGL_mesa.so
 29c432486b380cb3995f92581559c15be3a64b59868a6474210dc89d97946a08       17116  arm/libGLESv1_CM_mesa.so
 3557cb3a87addaa910633f9911bed3a7372beba4eb4d972127e24b01b5021a63       42300  arm/libGLESv2_mesa.so
-30d6cd084ffb2b80d4500dbbff8349b45f52b1bfb05773fdeb6f4945b1939fd6    17901372  arm/libgallium_dri.so
-772db42d993eb3a0df111a9bd9851679c7f0d5875f188e3cd3a22fb7f65c2005    15495080  arm/vulkan.exynos7420.so
+4660ade97a0ac745c7522163e296a8fd4f3fce1ddb963f35b02f2c386203e752    17901372  arm/libgallium_dri.so
+eeb9e2bae565e2fb8d99306c988af228d206bf373e9943d80d5e2979d6cb1fe5    15495128  arm/vulkan.exynos7420.so
