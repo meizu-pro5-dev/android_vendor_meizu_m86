@@ -1,0 +1,76 @@
+From d543a9db8072040c4a1ff5f46e902cf958c03130 Mon Sep 17 00:00:00 2001
+From: m86-mesa-build <m86@meizu-pro5-dev.local>
+Date: Mon, 28 Dec 2026 20:34:41 +0000
+Subject: [PATCH] midgard/ra: enforce source bitsize alignment and trim spill
+ move mask
+
+In build_ra_state(), source operands read with a larger bitsize than
+their definition (most notably 32-bit u32 spill moves emitted by
+mir_spill_register() for spilled 16-bit FP16 values) did not raise
+min_alignment[node] or found_class[node]. Under r22p0 top-down
+sub-register packing (is_small_rigid), a spilled 16-bit scalar could
+land at an odd 2-byte offset (e.g. R1.h, byte 14), causing
+offset_swizzle() to truncate (offset >> 2) in release builds and store
+the wrong 16-bit half-word into TLS.
+
+Fix this by:
+1. Enforcing min_alignment[node] >= log2(src_size / 8) and updating
+   found_class[node] from each source read bytemask, promoting bound
+   to 16 when alignment or range exceeds 8 bytes.
+2. Trimming the spill-store v_mov mask in mir_spill_register() to
+   write_mask so sub-vec4 spills only read the actual 32-bit words
+   stored by ST.128.
+---
+ src/panfrost/compiler/midgard/midgard_ra.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/midgard/midgard_ra.c
+index 038f003..95fb7e2 100644
+--- a/src/panfrost/compiler/midgard/midgard_ra.c
++++ b/src/panfrost/compiler/midgard/midgard_ra.c
+@@ -1891,11 +1891,19 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
+                min_bound[ins->dest] = 16;
+                perm_ok[ins->dest] = false;
+             }
+-         } else if (src_size == 16)
++         } else if (src_size == 16) {
++            min_alignment[node] = MAX2(min_alignment[node], 1);
+             min_bound[node] = MAX2(min_bound[node], 8);
++         } else if (src_size == 32) {
++            min_alignment[node] = MAX2(min_alignment[node], 2);
++         } else if (src_size == 64) {
++            min_alignment[node] = MAX2(min_alignment[node], 3);
++         }
+ 
+          uint16_t rbm = mir_bytemask_of_read_components_index(ins, s);
+          l->full_bytemask[node] |= rbm;
++         if (rbm)
++            found_class[node] = MAX2(found_class[node], (unsigned)util_last_bit(rbm));
+ 
+          if (ins_forbid_src || (src_size != 16 && src_size != 32)) {
+             perm_ok[node] = false;
+@@ -1979,8 +1987,11 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
+    }
+ 
+    for (unsigned i = 0; i < ctx->temp_count; ++i) {
+-      lcra_set_alignment(l, i, min_alignment[i] ? min_alignment[i] : 2,
+-                         min_bound[i] ? min_bound[i] : 16);
++      unsigned align = min_alignment[i] ? min_alignment[i] : 2;
++      unsigned bound = min_bound[i] ? min_bound[i] : 16;
++      if (bound < (1u << align) || bound < found_class[i])
++         bound = 16;
++      lcra_set_alignment(l, i, align, bound);
+       lcra_restrict_range(l, i, found_class[i]);
+    }
+ 
+@@ -2740,6 +2751,7 @@ mir_spill_register(compiler_context *ctx, unsigned spill_node,
+                if (move) {
+                   midgard_instruction mv = v_mov(ins->dest, dest);
+                   mv.no_spill |= (1 << spill_class);
++                  mv.mask = write_mask;
+ 
+                   mir_insert_instruction_after_scheduled(ctx, block, ins, &mv);
+                }
+-- 
+2.43.0
+
